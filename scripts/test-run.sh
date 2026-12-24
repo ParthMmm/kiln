@@ -313,7 +313,9 @@ $k run "$d/scripts/good.dgl" --id r2 --embed --timeout 5m --dir "$D" >"$d/r2"
 [ "$(wc -l <"$d/r2")" = 2 ] && grep -q '/runs/r2/output/a.png$' "$d/r2" && grep -q '/runs/r2/output/b.png$' "$d/r2"
 grep -q 'embed_metadata=on' "$D/set"
 jq -e 'select(.job.id == "r2") | .job.timeout == "5m"' "$D/ledger.jsonl" >/dev/null
-# The models stay for the same script; another script unloads them once.
+# The models stay for every script that loads the same ones; a script with other models unloads them once.
+sed "s/a cat/a dog/" "$d/scripts/good.dgl" >"$d/scripts/alike.dgl"
+$k run "$d/scripts/alike.dgl" --id alike --dir "$D" >/dev/null
 [ ! -e "$D/unloads" ]
 # Preview frames come back with step events, from the same engine callback as draw.
 $k run "$d/scripts/good.dgl" --id pv1 --preview --json --dir "$D" >"$d/pv"

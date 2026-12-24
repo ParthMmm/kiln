@@ -31,7 +31,7 @@ fn options_of(verb: str) -> Vec<Opt> {
             opt("--vae", true, false, true), opt("--width", true, false, true), opt("--height", true, false, true), opt("--steps", true, false, true),
             opt("--cfg", true, false, true), opt("--steady-cfg", false, false, true), opt("--cache", true, false, true), opt("--image", true, false, true), opt("--strength", true, false, true),
             opt("--mask", true, false, true), opt("--refine", false, false, true), opt("--refine-scale", true, false, true), opt("--refine-strength", true, false, true),
-            opt("--refine-steps", true, false, true), opt("--edit", true, false, true), opt("--sampler", true, false, true), opt("--scheduler", true, false, true),
+            opt("--refine-steps", true, false, true), opt("--refine-cfg", true, false, true), opt("--edit", true, false, true), opt("--sampler", true, false, true), opt("--scheduler", true, false, true),
             opt("--seed", true, false, true), opt("--lora", true, true, true), opt("--upscale", false, false, true), opt("--no-upscale", false, false, true),
             opt("--takes", true, false, true), opt("--priority", true, false, true), opt("--warm", true, false, true), opt("--embed", false, false, true),
             opt("--private", false, false, true), opt("--why", true, false, true), opt("--id", true, false, true), opt("--preview", false, false, true),
@@ -229,6 +229,9 @@ pub fn job_from_flags(dir: str, p: Parsed, prompt: str, fallback_seed: u64) -> R
     }
     if one(p, "--refine-steps") is .Some(v) {
         match need_u64("--refine-steps", v) { .Ok(x) => { job.refine_steps = x; set.refine_part = true }, .Err(why) => return .Err(why) }
+    }
+    if one(p, "--refine-cfg") is .Some(v) {
+        match need_f64("--refine-cfg", v) { .Ok(x) => { job.refine_cfg = x; set.refine_part = true; set.refine_cfg = true }, .Err(why) => return .Err(why) }
     }
     if one(p, "--edit") is .Some(v) { job.edit = v }
     if one(p, "--sampler") is .Some(v) { job.sampler = v; set.sampler = true }

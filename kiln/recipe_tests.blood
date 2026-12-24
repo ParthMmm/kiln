@@ -262,7 +262,12 @@ test "a refined picture gets a second pass, and only where the recipe can" {
     j.upscale = false
     assert output_size(j) == (1248, 1824)
     let back = match job_text(job_to_json(j)) { .Ok(b) => b.0, .Err(_) => default_job() }
-    assert back.refine && back.refine_strength == 0.3 && back.refine_scale == 1.5 && back.refine_steps == 10
+    assert back.refine && back.refine_strength == 0.3 && back.refine_scale == 1.5 && back.refine_steps == 10 && back.refine_cfg == 2.5
+    assert s.contains("scale = 2.5)")
+    j.refine_cfg = 1.0
+    let quick = match script_of(j, r, test_paths(r), tune_of("forward")) { .Ok(x) => x, .Err(_) => "" }
+    assert quick.contains("refined = predictor(model, positive)") && !quick.contains("scale = 2.5)")
+    j.refine_cfg = 2.5
     j.width = 1536
     j.height = 2048
     assert (wrong_with(r, j) ?? "").contains("2304x3072")

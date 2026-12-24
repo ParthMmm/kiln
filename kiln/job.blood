@@ -39,6 +39,8 @@ pub struct Job {
     refine_strength: f64 = 0.2
     /// The steps that the second pass really draws.
     refine_steps: u64 = 10
+    /// The guidance of the second pass; 1 is none and takes half the time.
+    refine_cfg: f64 = 2.5
     upscale: bool = true
     takes: u64 = 1
     priority: str = "normal"
@@ -69,8 +71,9 @@ pub struct JobSet {
     sampler: bool = false,
     scheduler: bool = false,
     strength: bool = false,
-    /// One of the three numbers of the second pass.
+    /// One of the four numbers of the second pass.
     refine_part: bool = false,
+    refine_cfg: bool = false,
 }
 
 /// The settings that are not part of the API. The environment names them for a measurement.
@@ -117,12 +120,12 @@ pub fn job_to_json(j: Job) -> str {
         for s in j.sets { sets.push(std.json.encode(s)) }
         return "{\"id\":${std.json.encode(j.id)},\"script\":${std.json.encode(j.script)},\"sets\":[${std.text.join(sets, ",")}],\"timeout\":${std.json.encode(j.timeout)},\"priority\":${std.json.encode(j.priority)},\"warm\":${std.json.encode(j.warm)},\"embed\":${j.embed},\"private\":${j.private},\"why\":${std.json.encode(j.why)},\"preview\":${j.preview}}"
     }
-    let parts = if j.refine { ",\"refineScale\":${j.refine_scale},\"refineStrength\":${j.refine_strength},\"refineSteps\":${j.refine_steps}" } else { "" }
+    let parts = if j.refine { ",\"refineScale\":${j.refine_scale},\"refineStrength\":${j.refine_strength},\"refineSteps\":${j.refine_steps},\"refineCfg\":${j.refine_cfg}" } else { "" }
     "{\"id\":${std.json.encode(j.id)},\"prompt\":${std.json.encode(j.prompt)},\"negative\":${std.json.encode(j.negative)},\"recipe\":${std.json.encode(j.recipe)},\"base\":${std.json.encode(j.base)},\"textEncoder\":${std.json.encode(j.text_encoder)},\"vae\":${std.json.encode(j.vae)},\"width\":${j.width},\"height\":${j.height},\"steps\":${j.steps},\"cfg\":${j.cfg},\"steadyCfg\":${j.steady_cfg},\"cache\":${j.cache},\"image\":${std.json.encode(j.image)},\"strength\":${j.strength},\"mask\":${std.json.encode(j.mask)},\"edit\":${std.json.encode(j.edit)},\"sampler\":${std.json.encode(j.sampler)},\"scheduler\":${std.json.encode(j.scheduler)},\"seed\":${j.seed},\"loras\":[${std.text.join(loras, ",")}],\"refine\":${j.refine}$parts,\"upscale\":${j.upscale},\"takes\":${j.takes},\"priority\":${std.json.encode(j.priority)},\"warm\":${std.json.encode(j.warm)},\"embed\":${j.embed},\"private\":${j.private},\"why\":${std.json.encode(j.why)},\"preview\":${j.preview}}"
 }
 
 fn job_field_names() -> Vec<str> {
-    let out: Vec<str> = ["id", "prompt", "negative", "recipe", "base", "textEncoder", "vae", "width", "height", "steps", "cfg", "steadyCfg", "cache", "image", "strength", "mask", "edit", "sampler", "scheduler", "seed", "loras", "refine", "refineScale", "refineStrength", "refineSteps", "upscale", "takes", "priority", "warm", "embed", "private", "why", "preview", "script", "sets", "timeout"]
+    let out: Vec<str> = ["id", "prompt", "negative", "recipe", "base", "textEncoder", "vae", "width", "height", "steps", "cfg", "steadyCfg", "cache", "image", "strength", "mask", "edit", "sampler", "scheduler", "seed", "loras", "refine", "refineScale", "refineStrength", "refineSteps", "refineCfg", "upscale", "takes", "priority", "warm", "embed", "private", "why", "preview", "script", "sets", "timeout"]
     out
 }
 
@@ -166,6 +169,7 @@ pub fn job_text(text: str) -> Result<(Job, JobSet), str> {
             "refineScale" => match v.as_f64() { .Some(x) => { job.refine_scale = x; set.refine_part = true; true }, .None => false },
             "refineStrength" => match v.as_f64() { .Some(x) => { job.refine_strength = x; set.refine_part = true; true }, .None => false },
             "refineSteps" => match v.as_u64() { .Some(x) => { job.refine_steps = x; set.refine_part = true; true }, .None => false },
+            "refineCfg" => match v.as_f64() { .Some(x) => { job.refine_cfg = x; set.refine_part = true; set.refine_cfg = true; true }, .None => false },
             "upscale" => match v.as_bool() { .Some(x) => { job.upscale = x; set.upscale = true; true }, .None => false },
             "takes" => match v.as_u64() { .Some(x) => { job.takes = x; true }, .None => false },
             "priority" => match v.as_str() { .Some(x) => { job.priority = x.clone(); true }, .None => false },

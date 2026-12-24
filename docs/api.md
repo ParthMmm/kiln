@@ -44,7 +44,7 @@ Every verb takes `--dir DIR` (default `$KILN_DIR`, else `~/.local/share/kiln`). 
 | `--steps N`, `--cfg X`, `--cache X` | `steps`, `cfg`, `cache` (numbers) | from the recipe |
 | `--steady-cfg` | `steadyCfg` | false: the second half of the steps has cfg 1, which is faster. true keeps `cfg` for every step. Needs `cfg` above 1 |
 | `--refine` | `refine` | false; true draws a second pass, see "Finer faces and skin" |
-| `--refine-scale X`, `--refine-strength X`, `--refine-steps N` | `refineScale`, `refineStrength`, `refineSteps` | 1.5, 0.2, 10. Only with `--refine` |
+| `--refine-scale X`, `--refine-strength X`, `--refine-steps N`, `--refine-cfg X` | `refineScale`, `refineStrength`, `refineSteps`, `refineCfg` | 1.5, 0.2, 10, 2.5. Only with `--refine` |
 | `--edit FILE` | `edit` | none; the picture that the prompt changes. Not with `--image` |
 | `--sampler NAME`, `--scheduler NAME` | `sampler`, `scheduler` | from the recipe; a wrong name lists the right ones |
 | `--image FILE` | `image` | none; the picture to start from |
@@ -90,7 +90,7 @@ The paths of `image` and `mask` are private in the same way as the prompt. A mis
 - `refineStrength`, 0.05 to 1, is how much may change. Only 0.2 was measured.
 - `refineSteps`, 1 to 50, is the number of steps really drawn, whatever the strength.
 - `refineScale` is 1 to 2. Each side is rounded down to a multiple of 16, and the result has at most 3,732,480 pixels, such as 1728x2160.
-- The second pass uses cfg 2.5 in every step and no cache; with `cfg` 1 it uses no guidance either.
+- `refineCfg`, 0 to 30, is the guidance in every step of the second pass, which uses no cache. 1 is none and halves the time of these steps; faces come out nearly as good, with slightly duller eyes. `--refine-cfg 1 --refine-steps 6` is the quick form: about 6 s more than a plain picture at 832x1216 on an RTX 5070 Ti, where the defaults take 14 s more. It is 1 when `cfg` is 1.
 - The upscaler stays off unless `--upscale` asks for it: it makes a refined picture larger, not better.
 - It works with `--image`, not with `--mask` or `--edit`. The step events count on through the second pass: 35 steps for 25 and 10.
 - `facts.refine` has its settings, its size and `seconds`, the time from the end of the first pass to the end of the second. Without it, `facts.refine` is null.
@@ -116,6 +116,7 @@ kiln run script.dgl --set seed=7 --set prompt="a brass telescope"
 - `--list` reads the `var` block and the `@input` comments above its lines. A variable without a comment is listed too.
 - It also takes `--priority`, `--warm`, `--private`, `--why`, `--id`, `--detach`, `--preview`, `--embed` and `--json` (events), as `draw` does, and `--timeout 30m`, the longest that it may hold the card (at most 2h).
 - A relative path in the script starts in a folder of this run, `DIR/runs/ID`. There `models` is the model folder, so `models/vae/ae.sft` finds a ComfyUI file. A relative path in `--set` for a picture or model starts where the caller stands.
+- The models stay loaded for the next script when it loads the same models, so queue scripts together.
 - Missing model files are an error that names them all, and nothing is queued. kiln does not download them.
 - `done` has `files`, the absolute path of everything the script saved, in place of `file`, `seed`, `width` and `height`. They stay in `DIR/runs/ID`; with `--private` they move to `DIR/out/ID`. A script that saves nothing has failed. When a script fails, `message` is what the engine said, with the line; a private run keeps the general message. A script may save video; `draw` cannot.
 

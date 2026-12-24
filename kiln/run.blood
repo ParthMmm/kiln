@@ -614,6 +614,16 @@ priv fn move_private_files(dir: str, id: str, run_dir: str, saved: Vec<str>) -> 
     .Some(move out)
 }
 
+/// The lines of a script that load a model.
+priv fn loader_lines(source: str) -> str {
+    let out: Vec<str> = []
+    for line in source.split("\n") {
+        let l = line.trim()
+        if !l.starts_with("#") && (l.contains("load_") || l.contains("::load(")) && !l.contains("image::") { out.push(l.clone()) }
+    }
+    std.text.join(out, "\n")
+}
+
 /// Runs one script job in the worker. It uses the same queue, events and ledger as a drawing.
 pub fn run_job(dir: str, p: Places, job: Job, tune: Tune, mut loaded: str, mut loaded_key: str) needs { Tool, Engine } {
     let began = now_ms()
@@ -638,8 +648,8 @@ pub fn run_job(dir: str, p: Places, job: Job, tune: Tune, mut loaded: str, mut l
     }
     let inputs: Vec<RunInput> = match parse_inputs(rewritten.clone()) { .Ok(v) => v, .Err(_) => [] }
     let named = named_files(inputs, job.sets.clone())
-    // The models stay for the same script with the same files. An empty recipe name keeps the key apart from a drawing's.
-    let key = "|${job.script}|${std.text.join(model_candidates(inputs), "|")}"
+    // The models stay for every script that loads the same ones. An empty recipe name keeps the key apart from a drawing's.
+    let key = "|${loader_lines(rewritten)}|${std.text.join(model_candidates(inputs), "|")}"
     let cold = loaded != tune.vram || loaded_key != key
     let switched = loaded_key.is_empty() || loaded_key == key || Engine.unload() == 0
     if !switched || (loaded != tune.vram && Engine.vram(tune.vram) != 0) {
