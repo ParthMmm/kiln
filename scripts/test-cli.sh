@@ -15,7 +15,7 @@ mkrun() {
 }
 refuse() { if "$@" >/dev/null 2>&1; then echo "accepted: $*"; exit 1; fi; }
 # Version, help and strict options with the nearest word.
-[ "$("$k" --version)" = "0.4.0" ]
+[ "$("$k" --version)" = "0.4.1" ]
 "$k" help | grep -q 'kiln draw'; "$k" help draw | grep -q -- '--steps'
 e=0; "$k" help nope >"$d/o" 2>"$d/e" || e=$?; [ $e = 2 ]
 mkrun opt

@@ -1,7 +1,7 @@
 /// What a recipe allows, and the engine scripts that draw each family.
 namespace kiln
 
-pub const VERSION: str = "0.4.0"
+pub const VERSION: str = "0.4.1"
 
 /// The defaults of `Job`; a test holds them together.
 pub const BASE: str = "moss_image_sft_int8_convrot.safetensors"
