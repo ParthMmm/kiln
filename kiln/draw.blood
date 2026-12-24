@@ -263,9 +263,12 @@ test "a job by the contract, and what is refused" {
 test "errors become kinds, and the queue knows who may wait" {
     assert kind_of(STOPPED) is .Stopped && kind_of("failed to allocate CUDA0 buffer") is .Memory && kind_of("cannot build LoRA variant of denoiser") is .Model && kind_of("odd") is .Engine
     let agent = "{\"waiting\":[{\"class\":\"agent\",\"since\":1000}]}"
-    assert line_in(agent, "screen") is .Nobody && line_in(agent, "agent") is .Someone
+    assert line_in(agent, "screen") is .Agent && line_in(agent, "agent") is .Someone
     assert line_in("{\"waiting\":[{\"class\":\"other\",\"since\":1000}]}", "screen") is .Someone && line_in("{\"waiting\":[]}", "agent") is .Nobody
-    // A worker that serves somebody at the screen: after 30 s without a picture, or once somebody waited 20 minutes.
+    // A worker that serves somebody at the screen: agents get the card after 8 s without a picture, never between two.
+    assert !gives_back(.Agent, "screen", false, 7_000, 7_000_000, 0) && gives_back(.Agent, "screen", false, 9_000, 9_000, 0)
+    assert !gives_back(.Agent, "screen", true, 9_000, 7_000_000, 7_000_000)
+    // Other work gets it after 30 s without a picture, or once it waited 20 minutes.
     assert !gives_back(.Someone, "screen", true, 0, 7_000_000, 1_199_000) && gives_back(.Someone, "screen", true, 0, 7_000_000, 1_201_000)
     assert !gives_back(.Someone, "screen", false, 29_000, 100_000, 100_000) && gives_back(.Someone, "screen", false, 31_000, 31_000, 31_000)
     assert gives_back(.Screen, "screen", true, 0, 0, 0) && !gives_back(.Nobody, "screen", false, 7_000_000, 7_000_000, 0)

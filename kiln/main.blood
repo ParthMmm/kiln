@@ -627,7 +627,7 @@ priv fn work(dir: str) -> u8 needs { Tool, Engine, JoinC, std.sys.Net, std.sys.P
         let own = gpu_class(stay.priority)
         let line = line_for_gpu(own)
         let now = now_ms()
-        if line is .Nobody { nobody_at = now }
+        if line is .Nobody || line is .Agent { nobody_at = now }
         if gives_back(line, own, drew, now - last_drew, now - began, now - nobody_at) {
             // The next starter waits for this worker's lock and brings the models back.
             std.sys.write_text("$dir/left", "card") ?? ()

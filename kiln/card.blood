@@ -7,6 +7,8 @@ pub const LOOPBACK: u32 = 2_130_706_433
 
 /// How long a worker that serves the screen keeps the card after its last picture while other work waits.
 const SCREEN_GRACE_MS: u64 = 30_000
+/// The same for agent and batch work, which gets the card only while nobody at the screen draws.
+const SCREEN_IDLE_MS: u64 = 8_000
 /// Work that waited this long behind such a worker gets one turn, between two pictures.
 const SCREEN_SLICE_MS: u64 = 1_200_000
 /// While others wait, a worker goes on with its own queue this long, because every new start loads the models again.
@@ -25,11 +27,11 @@ pub fn gpu_class(priority: str) -> str {
 }
 
 @derive(Copy)
-pub enum Line { Nobody, Someone, Screen }
+pub enum Line { Nobody, Agent, Someone, Screen }
 
 /// Who waits for the GPU. `screen` is somebody at the screen, waiting for it now. For a worker that serves
-/// the screen, agent and batch work never counts: some short job has always waited, and every start loads
-/// the models again. Other work counts as `Someone`; `gives_back` says how long it waits.
+/// the screen, agent and batch work is only `Agent`: some short job has always waited, and every start loads
+/// the models again. Other work counts as `Someone`; `gives_back` says how long each waits.
 pub fn line_for_gpu(own: str) -> Line needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if !gpu_present() { return .Nobody }
     let .Some(r) = call(GPU_CELL_PORT, "GET", "/v1/status", "") else { return .Nobody }
@@ -46,7 +48,10 @@ pub fn line_in(body: str, own: str) -> Line {
             i += 1
             let class: str = match one.get_view("class") { .Some(c) => c.as_str() ?? "", .None => "" }
             if class == "screen" { return .Screen }
-            if own == "screen" && (class == "agent" || class == "batch") { continue }
+            if own == "screen" && (class == "agent" || class == "batch") {
+                if found is .Nobody { found = .Agent }
+                continue
+            }
             found = .Someone
         }
     }
@@ -58,6 +63,7 @@ pub fn line_in(body: str, own: str) -> Line {
 pub fn gives_back(line: Line, own: str, drew: bool, idle: u64, age: u64, waited: u64) -> bool {
     match line {
         .Nobody => false,
+        .Agent => !drew && idle > SCREEN_IDLE_MS,
         .Screen => true,
         .Someone => if own == "screen" { idle > SCREEN_GRACE_MS || waited > SCREEN_SLICE_MS } else { !drew || age > SLICE_MS },
     }
