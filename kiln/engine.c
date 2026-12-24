@@ -161,7 +161,8 @@ uint32_t kiln_lives(const char *path, size_t n) {
 
 // What the engine's log said about the picture that runs now. `load` is reading weights; it happens inside
 // the other stages and is taken out of them.
-static struct { double load, before, encode, draw, decode, upscale; int skipped, kept; } spent;
+// `sampled` is when the first pass ended and `refined` when the last one did.
+static struct { double load, before, encode, draw, decode, upscale, sampled, refined; int skipped, kept; } spent;
 
 // Seconds of each step of the picture that runs now, without loading. The engine times a step from its start until
 // the result is back in RAM, so the card has finished it: this waits for nothing that was not waited for already.
@@ -193,7 +194,11 @@ static void on_log(enum sd_log_level_t level, const char *line, void *data) {
     double v;
     if ((v = seconds_after(line, "loading tensors completed, taking ")) >= 0) spent.load += v;
     else if ((v = seconds_after(line, "encode_prompt completed in ")) >= 0) stage(&spent.encode, v);
-    else if ((v = seconds_after(line, "sample completed in ")) >= 0) stage(&spent.draw, v);
+    else if ((v = seconds_after(line, "sample completed in ")) >= 0) {
+        stage(&spent.draw, v);
+        spent.refined = clock_now();
+        if (!spent.sampled) spent.sampled = spent.refined;
+    }
     else if ((v = seconds_after(line, "vae_decode completed in ")) >= 0) stage(&spent.decode, v);
     else if ((v = seconds_after(line, "upscale completed in ")) >= 0) stage(&spent.upscale, v);
     else if (strstr(line, "conditioning cache hit")) spent.kept++;
@@ -879,8 +884,8 @@ static uint32_t run_picture(const char *script, size_t n, bool limited, const ch
 
     static char json[8192];
     size_t at = (size_t)snprintf(json, sizeof json,
-        "{\"seconds\":{\"load\":%.2f,\"encode\":%.2f,\"draw\":%.2f,\"decode\":%.2f,\"upscale\":%.2f,\"save\":%.2f},\"cardPeakMiB\":%zu,\"cachedSteps\":%d,\"reusedPrompts\":%d,\"stepSeconds\":[",
-        spent.load, spent.encode, spent.draw, spent.decode, spent.upscale, rest > 0 ? rest : 0, card_peak >> 20, spent.skipped, spent.kept);
+        "{\"seconds\":{\"load\":%.2f,\"encode\":%.2f,\"draw\":%.2f,\"decode\":%.2f,\"upscale\":%.2f,\"save\":%.2f},\"refineSeconds\":%.2f,\"cardPeakMiB\":%zu,\"cachedSteps\":%d,\"reusedPrompts\":%d,\"stepSeconds\":[",
+        spent.load, spent.encode, spent.draw, spent.decode, spent.upscale, rest > 0 ? rest : 0, spent.refined - spent.sampled, card_peak >> 20, spent.skipped, spent.kept);
     for (int i = 0; i < steps.count; i++) at += (size_t)snprintf(json + at, sizeof json - at, "%s%.3f", i ? "," : "", steps.each[i]);
     at += (size_t)snprintf(json + at, sizeof json - at, "],\"stepCached\":[");
     for (int i = 0; i < steps.count; i++) at += (size_t)snprintf(json + at, sizeof json - at, "%s%d", i ? "," : "", from_cache(i));

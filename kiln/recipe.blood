@@ -10,6 +10,10 @@ pub const VAE: str = "flux2-vae.safetensors"
 /// GiB for models and work when LoRAs are merged. The process takes up to 0.65 more, 11.85 in all (measured). Without a limit the engine keeps
 /// the clean weights, 4.4 GiB, on the card beside the merged ones.
 pub const MERGE_VRAM: str = "11.2"
+/// The largest second pass: 1728x2160 was measured and fits a card of 16 GB.
+pub const REFINE_PIXELS: u64 = 3_732_480
+/// The guidance of the second pass when the job has guidance at all.
+pub const REFINE_CFG: str = "2.5"
 pub const UPSCALER: str = "2xNomosUni_span_merged.safetensors"
 
 pub struct Places { dir: str, models: str, engine: str, out: str }
@@ -144,6 +148,9 @@ pub fn has_break(text: str) -> bool {
     false
 }
 
+/// The second pass was measured with MOSS only.
+priv fn can_refine(r: Recipe) -> bool { r.family == "moss_image" }
+
 /// The options of `draw` that this recipe can follow, with their defaults.
 pub fn takes_json(r: Recipe) -> str {
     let parts: Vec<str> = [
@@ -154,6 +161,7 @@ pub fn takes_json(r: Recipe) -> str {
         "\"height\":${r.defaults.height}",
         "\"steps\":${r.defaults.steps}",
         "\"cfg\":${r.defaults.cfg}",
+        "\"steadyCfg\":false",
         "\"cache\":${r.defaults.cache}",
         "\"sampler\":${std.json.encode(effective_sampler(r))}",
         "\"scheduler\":${std.json.encode(effective_scheduler(r))}",
@@ -163,6 +171,7 @@ pub fn takes_json(r: Recipe) -> str {
         "\"mask\":\"\"",
     ]
     if r.family == "flux2_klein" { parts.push("\"edit\":\"\"") }
+    if can_refine(r) { parts.push("\"refine\":false"); parts.push("\"refineScale\":1.5"); parts.push("\"refineStrength\":0.2"); parts.push("\"refineSteps\":10") }
     if r.defaults.cfg > 1.0 { parts.push("\"negative\":\"\"") }
     "{${std.text.join(parts, ",")}}"
 }
@@ -218,6 +227,15 @@ pub fn wrong_with(r: Recipe, j: Job) -> Option<str> {
     }
     if j.steps < r.limits.min_steps || j.steps > r.limits.max_steps { return .Some("steps is ${r.limits.min_steps} to ${r.limits.max_steps} for recipe ${r.name}") }
     for f in [j.base.clone(), j.text_encoder.clone(), j.vae.clone()] { if !name_ok(f) { return .Some("a model is the name of a model file") } }
+    if j.refine {
+        if !can_refine(r) { return .Some("recipe ${r.name} cannot refine; recipes that can refine: moss") }
+        if !j.mask.is_empty() { return .Some("--mask keeps the size of the picture, so --refine cannot be used with it") }
+        if j.refine_scale < 1.0 || j.refine_scale > 2.0 { return .Some("refine scale is 1 to 2") }
+        if j.refine_strength < 0.05 || j.refine_strength > 1.0 { return .Some("refine strength is 0.05 to 1") }
+        if j.refine_steps < 1 || j.refine_steps > 50 { return .Some("refine steps is 1 to 50") }
+        let size = refined_size(j)
+        if size.0 * size.1 > REFINE_PIXELS { return .Some("a refined picture has at most $REFINE_PIXELS pixels, and this one would be ${size.0}x${size.1}; make --width, --height or --refine-scale smaller") }
+    }
     if j.cache < 0.0 || j.cache > 3.0 { return .Some("cache is 0 to 3") }
     if j.cfg < 0.0 || j.cfg > 30.0 { return .Some("cfg is 0 to 30") }
     if !sampler_known(j.sampler) { return .Some("unknown sampler \"${j.sampler}\"; sampler is one of ${names_list(sampler_names())}") }
@@ -225,6 +243,7 @@ pub fn wrong_with(r: Recipe, j: Job) -> Option<str> {
     if has_break(j.prompt) || has_break(j.negative) {
         return .Some("the word BREAK in capitals is not allowed in a prompt or negative; the engine would give it a negative weight")
     }
+    if j.steady_cfg && j.cfg <= 1.0 { return .Some("--steady-cfg needs cfg above 1") }
     if j.cfg <= 1.0 && !j.negative.trim().is_empty() { return .Some("negative needs cfg above 1") }
     if !(j.priority == "interactive" || j.priority == "normal" || j.priority == "batch") {
         return .Some("priority is interactive, normal or batch")
@@ -249,6 +268,7 @@ pub fn finish_job(dir: str, job: Job, set: JobSet, fallback_seed: u64) -> Result
     if !out.edit.is_empty() { out.edit = path_absolute(out.edit.clone()) }
     if !out.image.is_empty() && !out.edit.is_empty() { return .Err("--edit and --image cannot be used together") }
     if !out.mask.is_empty() && out.image.is_empty() { return .Err("--mask needs --image") }
+    if set.refine_part && !out.refine { return .Err("--refine-scale, --refine-strength and --refine-steps need --refine") }
     if set.strength && out.image.is_empty() { return .Err("--strength needs --image") }
     if !out.mask.is_empty() && (set.width || set.height) { return .Err("--mask keeps the size of the picture, so --width and --height cannot be used with it") }
     if !out.mask.is_empty() && set.upscale && out.upscale { return .Err("--mask keeps the size of the picture, so --upscale cannot be used with it") }
@@ -302,11 +322,11 @@ pub fn finish_job(dir: str, job: Job, set: JobSet, fallback_seed: u64) -> Result
             out.width = got.0
             out.height = got.1
         }
-        if !set.upscale { out.upscale = r.defaults.upscale }
+        if !set.upscale { out.upscale = r.defaults.upscale && !out.refine }
     } else {
         if !set.width { out.width = r.defaults.width }
         if !set.height { out.height = r.defaults.height }
-        if !set.upscale { out.upscale = r.defaults.upscale }
+        if !set.upscale { out.upscale = r.defaults.upscale && !out.refine }
     }
     let resolved = resolve_job(out, fallback_seed)
     if wrong_with(r, resolved) is .Some(why) { return .Err(why) }
@@ -410,10 +430,10 @@ pub fn time_of(s: Start, ran: str, loras: u64, joined: u64) -> str {
     "{\"waiting\":${s.waiting},\"loading\":${number_after(ran, "\"load\":")},\"joining\":${s.joining},\"text\":${number_after(ran, "\"encode\":")},\"drawing\":${number_after(ran, "\"draw\":")},\"decoding\":${number_after(ran, "\"decode\":")},\"upscaling\":${number_after(ran, "\"upscale\":")},\"saving\":${number_after(ran, "\"save\":")},\"warm\":${s.why.is_empty()},\"coldBecause\":\"${s.why}\",\"loras\":$loras,\"joined\":$joined,\"freeVramMiB\":${s.free_vram_mib},\"freeRamMiB\":${s.free_ram_mib},\"cpuPressure\":${s.cpu_pressure},\"stepSeconds\":${list_after(ran, "\"stepSeconds\":")},\"stepCached\":${list_after(ran, "\"stepCached\":")}}"
 }
 
-/// CFG for each step: the job's value in the first half, then 1.
+/// CFG for each step: the job's value in the first half, then 1, or that value in every step when it is steady.
 priv fn guidance(j: Job) -> str {
     let each: Vec<str> = []
-    for n in 0..j.steps { each.push(if j.cfg <= 1.0 || n < j.steps / 2 { "${j.cfg}" } else { "1.0" }) }
+    for n in 0..j.steps { each.push(if j.cfg <= 1.0 || j.steady_cfg || n < j.steps / 2 { "${j.cfg}" } else { "1.0" }) }
     std.text.join(each, ", ")
 }
 
@@ -423,8 +443,12 @@ priv fn guidance(j: Job) -> str {
 pub fn facts_of(r: Recipe, j: Job, tune: Tune, engine: str, files: str, ran: str, seconds: f64, cold: bool, ready: Ready, time: str) -> str {
     let stronger: Vec<str> = []
     for f in ready.stronger { stronger.push(std.json.encode(f)) }
-    let scale: u64 = if j.upscale { 2 } else { 1 }
-    "{\"kiln\":\"$VERSION\",\"engine\":${std.json.encode(engine)},\"files\":$files,\"strongerThanApart\":[${std.text.join(stronger, ",")}],\"loraMode\":\"${tune.lora_mode}\",\"lorasJoined\":${ready.joined},\"mergeFailed\":${ready.merge_failed},\"seed\":${j.seed},\"width\":${j.width},\"height\":${j.height},\"outputWidth\":${j.width * scale},\"outputHeight\":${j.height * scale},\"steps\":${j.steps},\"cfg\":[${guidance(j)}],\"sampler\":${std.json.encode(j.sampler)},\"scheduler\":${std.json.encode(j.scheduler)},\"shift\":${effective_shift(r)},\"cache\":{\"mode\":\"easycache\",\"threshold\":${j.cache},\"start\":0.15,\"end\":0.95},\"attention\":\"int8\",\"decodeTile\":${tune.decode_tile},\"upscaleTile\":${tune.upscale_tile},\"maxVramGiB\":${tune.vram},\"cold\":$cold,\"totalSeconds\":$seconds,\"time\":$time,\"ran\":$ran}"
+    let size = output_size(j)
+    let refine = if j.refine {
+        let small = refined_size(j)
+        "{\"scale\":${j.refine_scale},\"strength\":${j.refine_strength},\"steps\":${j.refine_steps},\"cfg\":${REFINE_CFG},\"width\":${small.0},\"height\":${small.1},\"seconds\":${number_after(ran, "\"refineSeconds\":")}}"
+    } else { "null" }
+    "{\"kiln\":\"$VERSION\",\"engine\":${std.json.encode(engine)},\"files\":$files,\"strongerThanApart\":[${std.text.join(stronger, ",")}],\"loraMode\":\"${tune.lora_mode}\",\"lorasJoined\":${ready.joined},\"mergeFailed\":${ready.merge_failed},\"seed\":${j.seed},\"width\":${j.width},\"height\":${j.height},\"outputWidth\":${size.0},\"outputHeight\":${size.1},\"refine\":$refine,\"steps\":${j.steps},\"cfg\":[${guidance(j)}],\"sampler\":${std.json.encode(j.sampler)},\"scheduler\":${std.json.encode(j.scheduler)},\"shift\":${effective_shift(r)},\"cache\":{\"mode\":\"easycache\",\"threshold\":${j.cache},\"start\":0.15,\"end\":0.95},\"attention\":\"int8\",\"decodeTile\":${tune.decode_tile},\"upscaleTile\":${tune.upscale_tile},\"maxVramGiB\":${tune.vram},\"cold\":$cold,\"totalSeconds\":$seconds,\"time\":$time,\"ran\":$ran}"
 }
 
 pub fn picture_path(p: Places, j: Job) -> str { "${p.out}/${j.id}.png" }
@@ -473,6 +497,26 @@ priv fn guided_lines(j: Job, size: str, extra: str) -> Vec<str> {
 }
 
 priv fn size_arg(wanted: bool, width: u64, height: u64) -> str { if wanted { ", width = $width, height = $height" } else { "" } }
+
+/// The second pass: the first picture made larger, then the last `refine_steps` steps of a schedule long enough that they start at `refine_strength`.
+priv fn refine_lines(j: Job, shift: str, tile_arg: str) -> Vec<str> {
+    let size = refined_size(j)
+    let steps = (j.refine_steps.to_f64() / j.refine_strength + 0.000001).to_u64()
+    let out: Vec<str> = []
+    out.push("    first = vae_decode(vae, dit_to_vae_latents(vae, latent)$tile_arg, dtype = \"f32\")")
+    out.push("    larger = tensor::interpolate(first, size = [${size.0}, ${size.1}], mode = \"lanczos\")")
+    out.push("    refine_rng = make_rng(\"cuda\", seed = ${j.seed})")
+    out.push("    refine_base = vae_to_dit_latents(vae, vae_encode(vae, larger, rng = refine_rng))")
+    if j.cfg <= 1.0 {
+        out.push("    refined = predictor(model, positive)")
+    } else {
+        out.push("    refined = cfg(predictor(model, positive), predictor(model, negative), scale = $REFINE_CFG)")
+    }
+    out.push("    refine_sigmas = make_sigmas(refined, latent = refine_base, steps = $steps, scheduler = \"${j.scheduler}\", flow_shift = $shift)[${steps - j.refine_steps}:]")
+    out.push("    refine_start = add_noise(refined, refine_base, tensor::randn_like(refine_base, rng = refine_rng), sigma = refine_sigmas[0])")
+    out.push("    refined_latent = sample(refine_start, refine_sigmas, predict = refined, method = \"${j.sampler}\", rng = refine_rng)")
+    out
+}
 
 /// Files a drawing script may read: its model files and the pictures that the job names.
 pub fn named_of(j: Job, paths: ModelPaths, ready: Vec<(str, f64)>) -> str needs { std.sys.Fs } {
@@ -676,7 +720,9 @@ fn encode_reference(pixels, vae, rng) {
         lines.push("    rng = make_rng(\"cuda\", seed = ${j.seed})")
         lines.push("    start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])")
         lines.push("    latent = sample(start, sigmas, predict = guided, method = \"${j.sampler}\", rng = rng$cache_arg)")
-        lines.push("    image = vae_decode(vae, dit_to_vae_latents(vae, latent)$tile_arg)")
+        let drawn = if j.refine { "refined_latent" } else { "latent" }
+        if j.refine { for line in refine_lines(j, shift_s, tile_arg) { lines.push(line.clone()) } }
+        lines.push("    image = vae_decode(vae, dit_to_vae_latents(vae, $drawn)$tile_arg)")
         lines.push("    return {image = $last, sigmas = sigmas}")
         lines.push("}")
     }

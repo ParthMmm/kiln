@@ -221,11 +221,14 @@ pub fn follow(dir: str, jobs: Vec<Job>, aheads: Vec<u64>, as_json: bool) -> u8 n
                     let total = try { std.num.parse_u64(cut.after)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
                     let pass: u64 = if words.len() > 1 { try { std.num.parse_u64(words[1])? } catch { std.Malformed { .. } | std.Overflow { .. } => 1 } } else { 1 }
                     if watches[i].job.script.is_empty() {
-                        if n > 0 && n != watches[i].step {
-                            watches[i].step = n
+                        // The second pass goes on counting where the first one ended.
+                        let drawn = if pass > 1 { watches[i].job.steps + n } else { n }
+                        if n > 0 && drawn != watches[i].step {
+                            watches[i].step = drawn
+                            let all = watches[i].job.steps + (if watches[i].job.refine { watches[i].job.refine_steps } else { 0 })
                             if as_json {
                                 let b64 = if watches[i].job.preview { shown(dir) } else { "" }
-                                event(event_step(id, n, watches[i].job.steps, b64))
+                                event(event_step(id, drawn, all, b64))
                             }
                         }
                     } else if n > 0 && total > 0 && (n != watches[i].step || pass != watches[i].pass) {

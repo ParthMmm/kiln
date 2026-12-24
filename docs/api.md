@@ -42,6 +42,9 @@ Every verb takes `--dir DIR` (default `$KILN_DIR`, else `~/.local/share/kiln`). 
 | `--base FILE`, `--text-encoder FILE`, `--vae FILE` | `base`, `textEncoder`, `vae` | from the recipe |
 | `--width N`, `--height N` | `width`, `height` | from the recipe |
 | `--steps N`, `--cfg X`, `--cache X` | `steps`, `cfg`, `cache` (numbers) | from the recipe |
+| `--steady-cfg` | `steadyCfg` | false: the second half of the steps has cfg 1, which is faster. true keeps `cfg` for every step. Needs `cfg` above 1 |
+| `--refine` | `refine` | false; true draws a second pass, see "Finer faces and skin" |
+| `--refine-scale X`, `--refine-strength X`, `--refine-steps N` | `refineScale`, `refineStrength`, `refineSteps` | 1.5, 0.2, 10. Only with `--refine` |
 | `--edit FILE` | `edit` | none; the picture that the prompt changes. Not with `--image` |
 | `--sampler NAME`, `--scheduler NAME` | `sampler`, `scheduler` | from the recipe; a wrong name lists the right ones |
 | `--image FILE` | `image` | none; the picture to start from |
@@ -49,7 +52,7 @@ Every verb takes `--dir DIR` (default `$KILN_DIR`, else `~/.local/share/kiln`). 
 | `--mask FILE` | `mask` | none; white is painted, black is kept. Only with `--image` |
 | `--seed N` | `seed` | a new one; the result says which |
 | `--lora FILE=STRENGTH`, again for more | `loras: [{"file": "...", "strength": 0.4}]` | none |
-| `--upscale`, `--no-upscale` | `upscale` | from the recipe; false with `--mask` |
+| `--upscale`, `--no-upscale` | `upscale` | from the recipe; false with `--mask` and with `--refine` |
 | `--takes N` | `takes` | 1; 1 to 16, seeds in a row |
 | `--priority interactive\|normal\|batch` | `priority` | `normal` |
 | `--warm 15m` | `warm` (the same text) | 15m for interactive, 2m for others |
@@ -79,6 +82,18 @@ With `--mask`, only the white part is painted:
 - To put a new object into a picture, use `moss`, with a `strength` near 1: it matches light and lines around the mask. `z-image-turbo` and `flux2-klein-4b` draw in few steps and often paint a scene of their own into the hole; they are good for a change of what is there, at 0.6 or less. `--edit` is the other way with `flux2-klein-4b`.
 
 The paths of `image` and `mask` are private in the same way as the prompt. A missing or unreadable file is found before anything is queued.
+
+## Finer faces and skin
+
+`--refine` draws the picture a second time: kiln makes the first picture `refineScale` times larger (Lanczos), adds a little noise and draws the last steps again at that size. The composition stays, and small faces, eyes and skin get detail that an upscaler cannot invent. It is for `moss`; other recipes refuse it.
+
+- `refineStrength`, 0.05 to 1, is how much may change. Only 0.2 was measured.
+- `refineSteps`, 1 to 50, is the number of steps really drawn, whatever the strength.
+- `refineScale` is 1 to 2. Each side is rounded down to a multiple of 16, and the result has at most 3,732,480 pixels, such as 1728x2160.
+- The second pass uses cfg 2.5 in every step and no cache; with `cfg` 1 it uses no guidance either.
+- The upscaler stays off unless `--upscale` asks for it: it makes a refined picture larger, not better.
+- It works with `--image`, not with `--mask` or `--edit`. The step events count on through the second pass: 35 steps for 25 and 10.
+- `facts.refine` has its settings, its size and `seconds`, the time from the end of the first pass to the end of the second. Without it, `facts.refine` is null.
 
 ## Changing a picture with words
 

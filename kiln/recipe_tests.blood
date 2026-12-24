@@ -246,3 +246,38 @@ test "the names in facts.time stay" {
     for part in ["\"waiting\":3.25", "\"loading\":6.08", "\"joining\":0.5", "\"text\":0.68", "\"drawing\":8.62", "\"decoding\":1.05", "\"upscaling\":0.25", "\"saving\":1.13", "\"warm\":false", "\"coldBecause\":\"card\"", "\"loras\":3", "\"joined\":2", "\"freeVramMiB\":9000", "\"freeRamMiB\":7000", "\"cpuPressure\":4.5", "\"stepSeconds\":[0.612,0.004]", "\"stepCached\":[0,1]"] { assert made.contains(part) }
     assert time_of(Start {}, "{}", 0, 0).contains("\"warm\":true,\"coldBecause\":\"\"") && time_of(Start {}, "{}", 0, 0).contains("\"stepSeconds\":[],\"stepCached\":[]")
 }
+
+test "a refined picture gets a second pass, and only where the recipe can" {
+    let r = test_recipe("moss_image")
+    let j = job_for(r)
+    let plain = match script_of(j, r, test_paths(r), tune_of("forward")) { .Ok(s) => s, .Err(_) => "" }
+    assert !plain.contains("refine") && output_size(j) == (1664, 2432)
+    j.refine = true
+    assert wrong_with(r, j).is_none()
+    let s = match script_of(j, r, test_paths(r), tune_of("forward")) { .Ok(x) => x, .Err(_) => "" }
+    // Ten steps drawn from 0.2 are the last ten of fifty.
+    assert s.contains("size = [1248, 1824]") && s.contains("steps = 50,") && s.contains("[40:]") && s.contains("dit_to_vae_latents(vae, refined_latent)")
+    j.refine_strength = 0.3
+    assert (match script_of(j, r, test_paths(r), tune_of("forward")) { .Ok(x) => x, .Err(_) => "" }).contains("[23:]")
+    j.upscale = false
+    assert output_size(j) == (1248, 1824)
+    let back = match job_text(job_to_json(j)) { .Ok(b) => b.0, .Err(_) => default_job() }
+    assert back.refine && back.refine_strength == 0.3 && back.refine_scale == 1.5 && back.refine_steps == 10
+    j.width = 1536
+    j.height = 2048
+    assert (wrong_with(r, j) ?? "").contains("2304x3072")
+    let z = test_recipe("z_image")
+    let zj = job_for(z)
+    zj.refine = true
+    assert (wrong_with(z, zj) ?? "").contains("cannot refine") && !takes_json(z).contains("refine") && takes_json(r).contains("\"refineSteps\":10")
+}
+
+test "steady cfg stays to the last step" {
+    let r = test_recipe("moss_image")
+    let j = job_for(r)
+    j.steady_cfg = true
+    let s = match script_of(j, r, test_paths(r), tune_of("forward")) { .Ok(x) => x, .Err(_) => "" }
+    assert !s.contains(", 1.0]") && wrong_with(r, j).is_none()
+    j.cfg = 1.0
+    assert wrong_with(r, j) == Option.Some("--steady-cfg needs cfg above 1")
+}

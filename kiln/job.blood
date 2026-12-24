@@ -17,6 +17,8 @@ pub struct Job {
     height: u64 = 1216
     steps: u64 = 25
     cfg: f64 = 2.0
+    /// Keeps `cfg` for every step; without it the second half of the steps has 1.
+    steady_cfg: bool = false
     /// EasyCache reuses a step while the picture changes no more than this; 0 draws every step.
     cache: f64 = 0.8
     /// The picture to start from; empty for a drawing from noise.
@@ -31,6 +33,12 @@ pub struct Job {
     scheduler: str = "discrete"
     seed: u64 = NO_SEED
     loras: Vec<Lora> = []
+    /// A second pass: the picture made larger and drawn again with little noise, for finer faces and skin.
+    refine: bool = false
+    refine_scale: f64 = 1.5
+    refine_strength: f64 = 0.2
+    /// The steps that the second pass really draws.
+    refine_steps: u64 = 10
     upscale: bool = true
     takes: u64 = 1
     priority: str = "normal"
@@ -61,6 +69,8 @@ pub struct JobSet {
     sampler: bool = false,
     scheduler: bool = false,
     strength: bool = false,
+    /// One of the three numbers of the second pass.
+    refine_part: bool = false,
 }
 
 /// The settings that are not part of the API. The environment names them for a measurement.
@@ -107,11 +117,12 @@ pub fn job_to_json(j: Job) -> str {
         for s in j.sets { sets.push(std.json.encode(s)) }
         return "{\"id\":${std.json.encode(j.id)},\"script\":${std.json.encode(j.script)},\"sets\":[${std.text.join(sets, ",")}],\"timeout\":${std.json.encode(j.timeout)},\"priority\":${std.json.encode(j.priority)},\"warm\":${std.json.encode(j.warm)},\"embed\":${j.embed},\"private\":${j.private},\"why\":${std.json.encode(j.why)},\"preview\":${j.preview}}"
     }
-    "{\"id\":${std.json.encode(j.id)},\"prompt\":${std.json.encode(j.prompt)},\"negative\":${std.json.encode(j.negative)},\"recipe\":${std.json.encode(j.recipe)},\"base\":${std.json.encode(j.base)},\"textEncoder\":${std.json.encode(j.text_encoder)},\"vae\":${std.json.encode(j.vae)},\"width\":${j.width},\"height\":${j.height},\"steps\":${j.steps},\"cfg\":${j.cfg},\"cache\":${j.cache},\"image\":${std.json.encode(j.image)},\"strength\":${j.strength},\"mask\":${std.json.encode(j.mask)},\"edit\":${std.json.encode(j.edit)},\"sampler\":${std.json.encode(j.sampler)},\"scheduler\":${std.json.encode(j.scheduler)},\"seed\":${j.seed},\"loras\":[${std.text.join(loras, ",")}],\"upscale\":${j.upscale},\"takes\":${j.takes},\"priority\":${std.json.encode(j.priority)},\"warm\":${std.json.encode(j.warm)},\"embed\":${j.embed},\"private\":${j.private},\"why\":${std.json.encode(j.why)},\"preview\":${j.preview}}"
+    let parts = if j.refine { ",\"refineScale\":${j.refine_scale},\"refineStrength\":${j.refine_strength},\"refineSteps\":${j.refine_steps}" } else { "" }
+    "{\"id\":${std.json.encode(j.id)},\"prompt\":${std.json.encode(j.prompt)},\"negative\":${std.json.encode(j.negative)},\"recipe\":${std.json.encode(j.recipe)},\"base\":${std.json.encode(j.base)},\"textEncoder\":${std.json.encode(j.text_encoder)},\"vae\":${std.json.encode(j.vae)},\"width\":${j.width},\"height\":${j.height},\"steps\":${j.steps},\"cfg\":${j.cfg},\"steadyCfg\":${j.steady_cfg},\"cache\":${j.cache},\"image\":${std.json.encode(j.image)},\"strength\":${j.strength},\"mask\":${std.json.encode(j.mask)},\"edit\":${std.json.encode(j.edit)},\"sampler\":${std.json.encode(j.sampler)},\"scheduler\":${std.json.encode(j.scheduler)},\"seed\":${j.seed},\"loras\":[${std.text.join(loras, ",")}],\"refine\":${j.refine}$parts,\"upscale\":${j.upscale},\"takes\":${j.takes},\"priority\":${std.json.encode(j.priority)},\"warm\":${std.json.encode(j.warm)},\"embed\":${j.embed},\"private\":${j.private},\"why\":${std.json.encode(j.why)},\"preview\":${j.preview}}"
 }
 
 fn job_field_names() -> Vec<str> {
-    let out: Vec<str> = ["id", "prompt", "negative", "recipe", "base", "textEncoder", "vae", "width", "height", "steps", "cfg", "cache", "image", "strength", "mask", "edit", "sampler", "scheduler", "seed", "loras", "upscale", "takes", "priority", "warm", "embed", "private", "why", "preview", "script", "sets", "timeout"]
+    let out: Vec<str> = ["id", "prompt", "negative", "recipe", "base", "textEncoder", "vae", "width", "height", "steps", "cfg", "steadyCfg", "cache", "image", "strength", "mask", "edit", "sampler", "scheduler", "seed", "loras", "refine", "refineScale", "refineStrength", "refineSteps", "upscale", "takes", "priority", "warm", "embed", "private", "why", "preview", "script", "sets", "timeout"]
     out
 }
 
@@ -142,6 +153,7 @@ pub fn job_text(text: str) -> Result<(Job, JobSet), str> {
             "height" => match v.as_u64() { .Some(x) => { job.height = x; set.height = true; true }, .None => false },
             "steps" => match v.as_u64() { .Some(x) => { job.steps = x; set.steps = true; true }, .None => false },
             "cfg" => match v.as_f64() { .Some(x) => { job.cfg = x; set.cfg = true; true }, .None => false },
+            "steadyCfg" => match v.as_bool() { .Some(x) => { job.steady_cfg = x; true }, .None => false },
             "cache" => match v.as_f64() { .Some(x) => { job.cache = x; set.cache = true; true }, .None => false },
             "image" => match v.as_str() { .Some(x) => { job.image = x.clone(); true }, .None => false },
             "strength" => match v.as_f64() { .Some(x) => { job.strength = x; set.strength = true; true }, .None => false },
@@ -150,6 +162,10 @@ pub fn job_text(text: str) -> Result<(Job, JobSet), str> {
             "sampler" => match v.as_str() { .Some(x) => { job.sampler = x.clone(); set.sampler = true; true }, .None => false },
             "scheduler" => match v.as_str() { .Some(x) => { job.scheduler = x.clone(); set.scheduler = true; true }, .None => false },
             "seed" => match v.as_u64() { .Some(x) => { job.seed = x; true }, .None => false },
+            "refine" => match v.as_bool() { .Some(x) => { job.refine = x; true }, .None => false },
+            "refineScale" => match v.as_f64() { .Some(x) => { job.refine_scale = x; set.refine_part = true; true }, .None => false },
+            "refineStrength" => match v.as_f64() { .Some(x) => { job.refine_strength = x; set.refine_part = true; true }, .None => false },
+            "refineSteps" => match v.as_u64() { .Some(x) => { job.refine_steps = x; set.refine_part = true; true }, .None => false },
             "upscale" => match v.as_bool() { .Some(x) => { job.upscale = x; set.upscale = true; true }, .None => false },
             "takes" => match v.as_u64() { .Some(x) => { job.takes = x; true }, .None => false },
             "priority" => match v.as_str() { .Some(x) => { job.priority = x.clone(); true }, .None => false },
@@ -300,9 +316,22 @@ pub fn event_step(id: str, step: u64, steps: u64, preview: str) -> str {
     "{\"event\":\"step\",\"id\":${std.json.encode(id)},\"step\":$step,\"steps\":$steps$tail}"
 }
 
+/// The size of the second pass: each side rounded down to a multiple of 16.
+pub fn refined_size(j: Job) -> (u64, u64) {
+    let w = (j.width.to_f64() * j.refine_scale).to_u64()
+    let h = (j.height.to_f64() * j.refine_scale).to_u64()
+    (w - w % 16, h - h % 16)
+}
+
+/// The size of the picture that is saved.
+pub fn output_size(j: Job) -> (u64, u64) {
+    let size = if j.refine { refined_size(j) } else { (j.width, j.height) }
+    if j.upscale { (size.0 * 2, size.1 * 2) } else { size }
+}
+
 pub fn event_done(j: Job, path: str, seconds: f64, warm: bool, facts: str) -> str {
-    let scale: u64 = if j.upscale { 2 } else { 1 }
-    "{\"event\":\"done\",\"id\":${std.json.encode(j.id)},\"file\":${std.json.encode(path)},\"seed\":${j.seed},\"width\":${j.width * scale},\"height\":${j.height * scale},\"seconds\":$seconds,\"warm\":$warm,\"facts\":$facts}"
+    let size = output_size(j)
+    "{\"event\":\"done\",\"id\":${std.json.encode(j.id)},\"file\":${std.json.encode(path)},\"seed\":${j.seed},\"width\":${size.0},\"height\":${size.1},\"seconds\":$seconds,\"warm\":$warm,\"facts\":$facts}"
 }
 
 pub fn event_failed_why(id: str, kind: Kind, why: str) -> str {
