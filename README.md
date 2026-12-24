@@ -6,9 +6,9 @@ Local pictures from the command line, for people and their agents. You give a pr
 kiln draw "A brass telescope on a wooden desk, morning light" --recipe z-image-turbo
 ```
 
-| `kiln draw` | `--edit`, "Make the telescope glossy cobalt blue" | `--mask`, "A cactus in a clay pot" | `kiln run`, [ControlNet](examples/z-image-controlnet.dgl) from [a sketch](examples/z-image-controlnet-control.png) |
+| `kiln draw` | `--edit`, "… cobalt blue" | `--mask`, "A cactus in a clay pot" | `kiln run`, [ControlNet](examples/z-image-controlnet.dgl) from [a sketch](examples/z-image-controlnet-control.png) |
 |---|---|---|---|
-| ![A brass telescope on a desk](docs/pictures/draw.jpg) | ![The same telescope, now blue](docs/pictures/edit.jpg) | ![The same picture with a cactus in place of the cup](docs/pictures/mask.jpg) | ![A stone cottage that follows a line drawing](docs/pictures/controlnet.jpg) |
+| <img src="docs/pictures/draw.jpg" alt="A brass telescope on a desk" width="145"> | <img src="docs/pictures/edit.jpg" alt="The same telescope, now blue" width="145"> | <img src="docs/pictures/mask.jpg" alt="The same picture with a cactus in place of the cup" width="145"> | <img src="docs/pictures/controlnet.jpg" alt="A stone cottage that follows a line drawing" width="145"> |
 
 One small program, written in [Blood](https://github.com/anomalyco/blood), queues the jobs, keeps the models loaded between pictures, and gives the graphics card back when it is idle. [stable-diffusion.cpp](https://github.com/leejet/stable-diffusion.cpp) does the drawing.
 
