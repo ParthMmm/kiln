@@ -7,13 +7,13 @@ if [ -n "${BLOOD:-}" ]; then
   blood=$BLOOD
 elif command -v blood >/dev/null 2>&1; then
   blood=$(command -v blood)
-elif [ -x "${HOME:-}/.blood/toolchains/v0.0.19/blood" ]; then
-  blood="${HOME:-}/.blood/toolchains/v0.0.19/blood"
+elif [ -x "${HOME:-}/.blood/toolchains/v0.0.22/blood" ]; then
+  blood="${HOME:-}/.blood/toolchains/v0.0.22/blood"
 else
   blood=
 fi
 if [ -z "$blood" ] || [ ! -x "$blood" ]; then
-  echo "blood.sh: no blood compiler. Install Blood 0.0.19 from https://github.com/anomalyco/blood or set BLOOD." >&2
+  echo "blood.sh: no blood compiler. Install Blood 0.0.22 from https://github.com/anomalyco/blood or set BLOOD." >&2
   exit 1
 fi
 lock=${BUILD_LOCK:-$root/.blood/build.lock}

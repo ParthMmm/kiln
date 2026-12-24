@@ -20,7 +20,7 @@ kiln draws pictures on the local NVIDIA card: a command line program in Blood, a
 - While you work, run `scripts/blood.sh` and the `scripts/test-NAME.sh` that covers your change. At the end, run `scripts/test.sh` once: it builds, runs every test and exits 0 only if all passed. It needs no graphics card. A test that fails only sometimes has a cause to find; a second run that passes proves nothing.
 - The tests use a stand-in engine that draws nothing. After a change to what is drawn or how jobs run, also draw a real picture and look at it. `--dir` with a folder of your own, whose `engine` links to `~/.local/share/kiln/engine`, keeps it out of the user's pictures and queue; set `KILN_MODELS` to the user's model folder.
 - Prompts, picture paths and LoRA names stay out of labels, logs and error messages, because other programs can read those.
-- Blood is young and changes often. This code is for 0.0.19; try a newer version in a change of its own.
+- Blood is young and changes often. This code is for 0.0.22; try a newer version in a change of its own.
 
 | File | What it holds |
 |---|---|

@@ -28,7 +28,7 @@ It has no graphical interface, no plugins and no training, and it does not open 
 ## What you need
 
 - Linux on x86-64, and an NVIDIA card with 8 GB of memory or more. MOSS needs about 11 GB free, the other two about 6 GB.
-- To build: Blood 0.0.19, git, cmake, ninja, a C++ compiler and the CUDA toolkit 12.8 or newer.
+- To build: Blood 0.0.22, git, cmake, ninja, a C++ compiler and the CUDA toolkit 12.8 or newer.
 
 Tested on one RTX 5070 Ti. The engine also builds for RTX 40, but has never run on one. RTX 20 and 30 have not been built.
 
