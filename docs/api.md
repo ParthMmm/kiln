@@ -45,6 +45,8 @@ Every verb takes `--dir DIR` (default `$KILN_DIR`, else `~/.local/share/kiln`). 
 | `--steady-cfg` | `steadyCfg` | false: the second half of the steps has cfg 1, which is faster. true keeps `cfg` for every step. Needs `cfg` above 1 |
 | `--refine` | `refine` | false; true draws a second pass, see "Finer faces and skin" |
 | `--refine-scale X`, `--refine-strength X`, `--refine-steps N`, `--refine-cfg X` | `refineScale`, `refineStrength`, `refineSteps`, `refineCfg` | 1.5, 0.2, 10, 2.5. Only with `--refine` |
+| `--refine-face` | `refineFace` | false; true draws each small face again, see "Only the faces" |
+| `--face-model FILE`, `--face-strength X`, `--face-steps N` | `faceModel`, `faceStrength`, `faceSteps` | `face_yolov8n.safetensors`, 0.35, 10. Only with `--refine-face` |
 | `--edit FILE` | `edit` | none; the picture that the prompt changes. Not with `--image` |
 | `--sampler NAME`, `--scheduler NAME` | `sampler`, `scheduler` | from the recipe; a wrong name lists the right ones |
 | `--image FILE` | `image` | none; the picture to start from |
@@ -94,6 +96,20 @@ The paths of `image` and `mask` are private in the same way as the prompt. A mis
 - The upscaler stays off unless `--upscale` asks for it: it makes a refined picture larger, not better.
 - It works with `--image`, not with `--mask` or `--edit`. The step events count on through the second pass: 35 steps for 25 and 10.
 - `facts.refine` has its settings, its size and `seconds`, the time from the end of the first pass to the end of the second. Without it, `facts.refine` is null.
+
+## Only the faces
+
+`--refine-face` leaves the picture as it is, upscaler included, and works on the faces in it. kiln finds them, cuts a square around each, draws the last steps of that square again at 768x768 and blends it back with a soft edge. Every pixel outside the squares stays the same, and so does the size of the picture. It is for `moss`; other recipes refuse it.
+
+- `faceStrength`, 0.05 to 1, is how much of a face may change, and `faceSteps`, 1 to 50, is the number of steps really drawn. Only 0.35 and 10 were measured. The whole prompt guides each face, without cfg and without a cache.
+- The square is 1.45 times the longer side of the face and at least 256 pixels, moved inside the picture where it would cross an edge.
+- Each face takes about 2 s more on an RTX 5070 Ti with warm models, and the search alone 0.2 s.
+- At most 4 faces are drawn again, the largest first. A face box of more than 168,500 pixels, about 340x500, has enough detail and is left alone. No face is no error: the picture is the usual one.
+- It works with `--image`, `--lora`, `--no-upscale` and `--refine`, and then comes last. It does not work with `--mask` or `--edit`.
+- The step events count on through the faces. How many there are shows only while they are drawn, so `steps` counts one face until there are more, and a picture without faces is done before the last step.
+- `facts.refineFace` has the settings, `found` and `drawn` with a box `[x, y, width, height]` for each face in pixels of the finished picture, and `seconds` for all of it. Without the option, `facts.refineFace` is null.
+
+**The face finder is a file you bring.** kiln does not ship or download one: the known models that fit are made with Ultralytics YOLOv8, whose makers put them under AGPL-3.0, and kiln is MIT. Any YOLOv8 *detection* model for faces works, once `scripts/convert_yolov8_to_safetensors.py` of stable-diffusion.cpp has converted it. Put it in the `detectors` folder of the models as `face_yolov8n.safetensors`, or give another name or a path with `--face-model`. A missing file is found before anything is queued.
 
 ## Changing a picture with words
 

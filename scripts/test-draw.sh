@@ -39,6 +39,12 @@ touch "$D/hold"; job p_4 false | draw >"$d/4" & a=$!; until_has started "$d/4"; 
 touch "$D/oom"; job p_6 false | draw >"$d/6" || true; rm "$D/oom"; jq -s -e '.[-1].kind == "Memory" and (.[-1].message|contains("secret")|not)' "$d/6" >/dev/null
 e=0; printf '{"id":"p_7","prompt":"x","shift":3}' | draw >"$d/7" 2>"$d/7e" || e=$?; [ $e = 2 ]; grep -q 'unknown field "shift"' "$d/7e"; [ ! -e "$D/queue/p_7.json" ]
 e=0; printf '{"id":"p_8","prompt":"x","loras":[{"file":"gone.safetensors","strength":1}]}' | draw >"$d/8" 2>"$d/8e" || e=$?; [ $e = 2 ]; grep -q 'no LoRA gone.safetensors' "$d/8e"; [ ! -e "$D/queue/p_8.json" ]
+# The face finder is a file the person brings. Without it nothing is queued, and the message says what is missing.
+face() { printf '{"id":"%s","prompt":"x","refineFace":true,"steps":25%s}' "$1" "$2"; }
+e=0; face p_9 '' | draw >"$d/9" 2>"$d/9e" || e=$?; [ $e = 2 ]; grep -q 'no face model face_yolov8n.safetensors.*does not ship' "$d/9e"; [ ! -e "$D/queue/p_9.json" ]
+e=0; face p_10 ',"faceModel":"/gone/f.safetensors"' | draw >"$d/10" 2>"$d/10e" || e=$?; [ $e = 2 ]; grep -q 'no face model /gone/f.safetensors' "$d/10e"
+e=0; "$k" draw x --dir "$D" --face-steps 8 2>"$d/12e" || e=$?; [ $e = 2 ]; grep -q 'need --refine-face' "$d/12e"
+echo f >"$d/f.safetensors"; face p_13 ',"faceModel":"'"$d"'/f.safetensors"' | draw >"$d/13"; jq -s -e '.[-1].event == "done" and all(.[]|select(.event=="step"); .steps == 35)' "$d/13" >/dev/null
 # No worker can start: the picture fails after the second try. A lost turn (75) is no failure.
 mkdir -p "$d/dead/kiln" "$d/lost/kiln" "$d/dead/bin" "$d/lost/bin"; cp "$here/kiln/start.sh" "$d/dead/kiln/"; cp "$here/kiln/start.sh" "$d/lost/kiln/"
 printf '#!/bin/sh\nexit 127\n' >"$d/dead/bin/gpu"; printf '#!/bin/sh\nexit 75\n' >"$d/lost/bin/gpu"; chmod +x "$d/dead/bin/gpu" "$d/lost/bin/gpu"

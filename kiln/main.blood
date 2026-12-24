@@ -24,6 +24,7 @@ Options of draw:
     --dir DIR  --negative TEXT  --recipe NAME  --base FILE  --text-encoder FILE  --vae FILE
     --width N  --height N  --steps N  --cfg X  --steady-cfg  --cache X  --image FILE  --strength X  --mask FILE  --edit FILE
     --refine  --refine-scale X  --refine-strength X  --refine-steps N  --refine-cfg X
+    --refine-face  --face-model FILE  --face-strength X  --face-steps N
     --sampler NAME  --scheduler NAME  --seed N
     --lora FILE=STRENGTH (again for more)  --upscale  --no-upscale  --takes N  --priority interactive|normal|batch
     --warm 15m  --embed  --private  --why TEXT  --id ID  --detach  --preview  --json  --label TEXT
@@ -716,7 +717,7 @@ priv fn join_verb(dir: str, p: Parsed) -> u8 needs { Tool, JoinC } {
 }
 
 priv fn usage_of(verb: str) -> str {
-    if verb == "draw" { return "kiln draw PROMPT [options]\n    --negative TEXT  --recipe NAME  --base FILE  --text-encoder FILE  --vae FILE\n    --width N  --height N  --steps N  --cfg X  --steady-cfg  --cache X  --image FILE  --strength X  --mask FILE  --edit FILE\n    --refine  --refine-scale X  --refine-strength X  --refine-steps N  --refine-cfg X\n    --sampler NAME  --scheduler NAME  --seed N\n    --lora FILE=STRENGTH (again for more)  --upscale  --no-upscale  --takes N  --priority interactive|normal|batch\n    --warm 15m  --embed  --private  --why TEXT  --id ID  --detach  --preview  --json  --dir DIR  --label TEXT\nkiln draw --json   (the job as JSON on standard input, events as JSON lines on standard output)" }
+    if verb == "draw" { return "kiln draw PROMPT [options]\n    --negative TEXT  --recipe NAME  --base FILE  --text-encoder FILE  --vae FILE\n    --width N  --height N  --steps N  --cfg X  --steady-cfg  --cache X  --image FILE  --strength X  --mask FILE  --edit FILE\n    --refine  --refine-scale X  --refine-strength X  --refine-steps N  --refine-cfg X\n    --refine-face  --face-model FILE  --face-strength X  --face-steps N\n    --sampler NAME  --scheduler NAME  --seed N\n    --lora FILE=STRENGTH (again for more)  --upscale  --no-upscale  --takes N  --priority interactive|normal|batch\n    --warm 15m  --embed  --private  --why TEXT  --id ID  --detach  --preview  --json  --dir DIR  --label TEXT\nkiln draw --json   (the job as JSON on standard input, events as JSON lines on standard output)" }
     if verb == "run" { return "kiln run SCRIPT.dgl [options]\n    --set NAME=VALUE (again for more)  --list  --timeout 30m  --priority interactive|normal|batch\n    --warm 15m  --embed  --private  --why TEXT  --id ID  --detach  --preview  --json  --dir DIR  --label TEXT" }
     if verb == "upscale" { return "kiln upscale PICTURE... [options]\n    --recipe NAME  --priority interactive|normal|batch  --private  --detach  --json  --dir DIR" }
     if verb == "wait" { return "kiln wait ID..." }

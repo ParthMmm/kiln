@@ -41,6 +41,13 @@ pub struct Job {
     refine_steps: u64 = 10
     /// The guidance of the second pass; 1 is none and takes half the time.
     refine_cfg: f64 = 2.5
+    /// Each small face of the finished picture drawn again larger and blended back.
+    refine_face: bool = false
+    /// The face finder: a file in the detectors folder of the models, or a path. kiln ships none.
+    face_model: str = "face_yolov8n.safetensors"
+    face_strength: f64 = 0.35
+    /// The steps that are really drawn for each face.
+    face_steps: u64 = 10
     upscale: bool = true
     takes: u64 = 1
     priority: str = "normal"
@@ -74,6 +81,8 @@ pub struct JobSet {
     /// One of the four numbers of the second pass.
     refine_part: bool = false,
     refine_cfg: bool = false,
+    /// One of the three settings of the faces.
+    face_part: bool = false,
 }
 
 /// The settings that are not part of the API. The environment names them for a measurement.
@@ -121,11 +130,12 @@ pub fn job_to_json(j: Job) -> str {
         return "{\"id\":${std.json.encode(j.id)},\"script\":${std.json.encode(j.script)},\"sets\":[${std.text.join(sets, ",")}],\"timeout\":${std.json.encode(j.timeout)},\"priority\":${std.json.encode(j.priority)},\"warm\":${std.json.encode(j.warm)},\"embed\":${j.embed},\"private\":${j.private},\"why\":${std.json.encode(j.why)},\"preview\":${j.preview}}"
     }
     let parts = if j.refine { ",\"refineScale\":${j.refine_scale},\"refineStrength\":${j.refine_strength},\"refineSteps\":${j.refine_steps},\"refineCfg\":${j.refine_cfg}" } else { "" }
-    "{\"id\":${std.json.encode(j.id)},\"prompt\":${std.json.encode(j.prompt)},\"negative\":${std.json.encode(j.negative)},\"recipe\":${std.json.encode(j.recipe)},\"base\":${std.json.encode(j.base)},\"textEncoder\":${std.json.encode(j.text_encoder)},\"vae\":${std.json.encode(j.vae)},\"width\":${j.width},\"height\":${j.height},\"steps\":${j.steps},\"cfg\":${j.cfg},\"steadyCfg\":${j.steady_cfg},\"cache\":${j.cache},\"image\":${std.json.encode(j.image)},\"strength\":${j.strength},\"mask\":${std.json.encode(j.mask)},\"edit\":${std.json.encode(j.edit)},\"sampler\":${std.json.encode(j.sampler)},\"scheduler\":${std.json.encode(j.scheduler)},\"seed\":${j.seed},\"loras\":[${std.text.join(loras, ",")}],\"refine\":${j.refine}$parts,\"upscale\":${j.upscale},\"takes\":${j.takes},\"priority\":${std.json.encode(j.priority)},\"warm\":${std.json.encode(j.warm)},\"embed\":${j.embed},\"private\":${j.private},\"why\":${std.json.encode(j.why)},\"preview\":${j.preview}}"
+    let face = if j.refine_face { ",\"faceModel\":${std.json.encode(j.face_model)},\"faceStrength\":${j.face_strength},\"faceSteps\":${j.face_steps}" } else { "" }
+    "{\"id\":${std.json.encode(j.id)},\"prompt\":${std.json.encode(j.prompt)},\"negative\":${std.json.encode(j.negative)},\"recipe\":${std.json.encode(j.recipe)},\"base\":${std.json.encode(j.base)},\"textEncoder\":${std.json.encode(j.text_encoder)},\"vae\":${std.json.encode(j.vae)},\"width\":${j.width},\"height\":${j.height},\"steps\":${j.steps},\"cfg\":${j.cfg},\"steadyCfg\":${j.steady_cfg},\"cache\":${j.cache},\"image\":${std.json.encode(j.image)},\"strength\":${j.strength},\"mask\":${std.json.encode(j.mask)},\"edit\":${std.json.encode(j.edit)},\"sampler\":${std.json.encode(j.sampler)},\"scheduler\":${std.json.encode(j.scheduler)},\"seed\":${j.seed},\"loras\":[${std.text.join(loras, ",")}],\"refine\":${j.refine}$parts,\"refineFace\":${j.refine_face}$face,\"upscale\":${j.upscale},\"takes\":${j.takes},\"priority\":${std.json.encode(j.priority)},\"warm\":${std.json.encode(j.warm)},\"embed\":${j.embed},\"private\":${j.private},\"why\":${std.json.encode(j.why)},\"preview\":${j.preview}}"
 }
 
 fn job_field_names() -> Vec<str> {
-    let out: Vec<str> = ["id", "prompt", "negative", "recipe", "base", "textEncoder", "vae", "width", "height", "steps", "cfg", "steadyCfg", "cache", "image", "strength", "mask", "edit", "sampler", "scheduler", "seed", "loras", "refine", "refineScale", "refineStrength", "refineSteps", "refineCfg", "upscale", "takes", "priority", "warm", "embed", "private", "why", "preview", "script", "sets", "timeout"]
+    let out: Vec<str> = ["id", "prompt", "negative", "recipe", "base", "textEncoder", "vae", "width", "height", "steps", "cfg", "steadyCfg", "cache", "image", "strength", "mask", "edit", "sampler", "scheduler", "seed", "loras", "refine", "refineScale", "refineStrength", "refineSteps", "refineCfg", "refineFace", "faceModel", "faceStrength", "faceSteps", "upscale", "takes", "priority", "warm", "embed", "private", "why", "preview", "script", "sets", "timeout"]
     out
 }
 
@@ -170,6 +180,10 @@ pub fn job_text(text: str) -> Result<(Job, JobSet), str> {
             "refineStrength" => match v.as_f64() { .Some(x) => { job.refine_strength = x; set.refine_part = true; true }, .None => false },
             "refineSteps" => match v.as_u64() { .Some(x) => { job.refine_steps = x; set.refine_part = true; true }, .None => false },
             "refineCfg" => match v.as_f64() { .Some(x) => { job.refine_cfg = x; set.refine_part = true; set.refine_cfg = true; true }, .None => false },
+            "refineFace" => match v.as_bool() { .Some(x) => { job.refine_face = x; true }, .None => false },
+            "faceModel" => match v.as_str() { .Some(x) => { job.face_model = x.clone(); set.face_part = true; true }, .None => false },
+            "faceStrength" => match v.as_f64() { .Some(x) => { job.face_strength = x; set.face_part = true; true }, .None => false },
+            "faceSteps" => match v.as_u64() { .Some(x) => { job.face_steps = x; set.face_part = true; true }, .None => false },
             "upscale" => match v.as_bool() { .Some(x) => { job.upscale = x; set.upscale = true; true }, .None => false },
             "takes" => match v.as_u64() { .Some(x) => { job.takes = x; true }, .None => false },
             "priority" => match v.as_str() { .Some(x) => { job.priority = x.clone(); true }, .None => false },
@@ -331,6 +345,16 @@ pub fn refined_size(j: Job) -> (u64, u64) {
 pub fn output_size(j: Job) -> (u64, u64) {
     let size = if j.refine { refined_size(j) } else { (j.width, j.height) }
     if j.upscale { (size.0 * 2, size.1 * 2) } else { size }
+}
+
+/// The step that a picture is at and how many it has, for step `n` of sampling pass `pass`: the picture, its second pass, then each face.
+/// How many faces there are shows only while they are drawn, so the end counts one of them until there are more.
+pub fn steps_so_far(j: Job, pass: u64, n: u64) -> (u64, u64) {
+    let whole = j.steps + (if j.refine { j.refine_steps } else { 0 })
+    let passes: u64 = if j.refine { 2 } else { 1 }
+    let before = if pass <= 1 { 0 } else if pass <= passes { j.steps } else { whole + (pass - passes - 1) * j.face_steps }
+    let faces: u64 = if !j.refine_face { 0 } else if pass <= passes { 1 } else { pass - passes }
+    (before + n, whole + faces * j.face_steps)
 }
 
 pub fn event_done(j: Job, path: str, seconds: f64, warm: bool, facts: str) -> str {

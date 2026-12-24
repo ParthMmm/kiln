@@ -161,8 +161,8 @@ uint32_t kiln_lives(const char *path, size_t n) {
 
 // What the engine's log said about the picture that runs now. `load` is reading weights; it happens inside
 // the other stages and is taken out of them.
-// `sampled` is when the first pass ended and `refined` when the last one did.
-static struct { double load, before, encode, draw, decode, upscale, sampled, refined; int skipped, kept; } spent;
+// `sampled` is when the first pass ended, `refined` when the last one of the whole picture did, and `faces` when the search for faces began.
+static struct { double load, before, encode, draw, decode, upscale, sampled, refined, faces; int skipped, kept; } spent;
 
 // Seconds of each step of the picture that runs now, without loading. The engine times a step from its start until
 // the result is back in RAM, so the card has finished it: this waits for nothing that was not waited for already.
@@ -196,12 +196,13 @@ static void on_log(enum sd_log_level_t level, const char *line, void *data) {
     else if ((v = seconds_after(line, "encode_prompt completed in ")) >= 0) stage(&spent.encode, v);
     else if ((v = seconds_after(line, "sample completed in ")) >= 0) {
         stage(&spent.draw, v);
-        spent.refined = clock_now();
+        if (!spent.faces) spent.refined = clock_now();
         if (!spent.sampled) spent.sampled = spent.refined;
     }
     else if ((v = seconds_after(line, "vae_decode completed in ")) >= 0) stage(&spent.decode, v);
     else if ((v = seconds_after(line, "upscale completed in ")) >= 0) stage(&spent.upscale, v);
     else if (strstr(line, "conditioning cache hit")) spent.kept++;
+    else if ((v = seconds_after(line, "detections::detect completed in ")) >= 0) spent.faces = clock_now() - v;
     const char *skip = strstr(line, "EasyCache skipped ");
     if (skip) spent.skipped = atoi(skip + strlen("EasyCache skipped "));
     if (level >= SD_LOG_WARN || getenv("KILN_LOG")) fprintf(stderr, "%s\n", line);
@@ -825,6 +826,18 @@ static bool draw_file_access(const char *path, sd_dgl_file_access_t access, void
     return allow_read(p, abs, access == SD_DGL_FILE_READ_MODEL);
 }
 
+// The face boxes that a script returns, 4 numbers for each, as JSON.
+static size_t write_boxes(char *to, size_t room, const sd_dgl_result_t *result, const char *name) {
+    const sd_tensor_t *boxes = result_tensor(result, name);
+    int64_t count = boxes && tensor_type(boxes) == SD_TENSOR_I64 ? tensor_dim(boxes, 1) : 0;
+    size_t at = (size_t)snprintf(to, room, "\"%s\":[", name);
+    for (int64_t i = 0; i < count && at + 64 < room; i++) {
+        const int64_t *b = (const int64_t *)tensor_data(boxes) + i * 4;
+        at += (size_t)snprintf(to + at, room - at, "%s[%d,%d,%d,%d]", i ? "," : "", (int)b[0], (int)b[1], (int)b[2], (int)b[3]);
+    }
+    return at + (size_t)snprintf(to + at, room - at, "],");
+}
+
 static uint32_t run_picture(const char *script, size_t n, bool limited, const char *models, size_t models_n,
                             const char *named, size_t named_n, uint32_t limit, const char *path, size_t path_n,
                             uint32_t embed, uint32_t yield) {
@@ -864,6 +877,7 @@ static uint32_t run_picture(const char *script, size_t n, bool limited, const ch
     sd_status_t status = run(context, source, NULL, 0, &result);
     atomic_store(&gives_way, false);
     alarm(0);
+    double face_seconds = spent.faces ? clock_now() - spent.faces : 0;
     if (policy_on) {
         set_access(context, NULL, NULL);
         free_policy(&policy);
@@ -884,8 +898,13 @@ static uint32_t run_picture(const char *script, size_t n, bool limited, const ch
 
     static char json[8192];
     size_t at = (size_t)snprintf(json, sizeof json,
-        "{\"seconds\":{\"load\":%.2f,\"encode\":%.2f,\"draw\":%.2f,\"decode\":%.2f,\"upscale\":%.2f,\"save\":%.2f},\"refineSeconds\":%.2f,\"cardPeakMiB\":%zu,\"cachedSteps\":%d,\"reusedPrompts\":%d,\"stepSeconds\":[",
-        spent.load, spent.encode, spent.draw, spent.decode, spent.upscale, rest > 0 ? rest : 0, spent.refined - spent.sampled, card_peak >> 20, spent.skipped, spent.kept);
+        "{\"seconds\":{\"load\":%.2f,\"encode\":%.2f,\"draw\":%.2f,\"decode\":%.2f,\"upscale\":%.2f,\"save\":%.2f},\"refineSeconds\":%.2f,\"faceSeconds\":%.2f,\"cardPeakMiB\":%zu,\"cachedSteps\":%d,\"reusedPrompts\":%d,",
+        spent.load, spent.encode, spent.draw, spent.decode, spent.upscale, rest > 0 ? rest : 0, spent.refined - spent.sampled, face_seconds, card_peak >> 20, spent.skipped, spent.kept);
+    if (spent.faces) {
+        at += write_boxes(json + at, 2048, result, "facesDrawn");
+        at += write_boxes(json + at, 2048, result, "facesFound");
+    }
+    at += (size_t)snprintf(json + at, sizeof json - at, "\"stepSeconds\":[");
     for (int i = 0; i < steps.count; i++) at += (size_t)snprintf(json + at, sizeof json - at, "%s%.3f", i ? "," : "", steps.each[i]);
     at += (size_t)snprintf(json + at, sizeof json - at, "],\"stepCached\":[");
     for (int i = 0; i < steps.count; i++) at += (size_t)snprintf(json + at, sizeof json - at, "%s%d", i ? "," : "", from_cache(i));

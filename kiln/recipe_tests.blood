@@ -58,7 +58,7 @@ priv fn test_paths(r: Recipe) -> ModelPaths {
     if r.files.tokenizer is .Some(_) { tokenizer = "/e/tokenizer.json" }
     ModelPaths {
         base: "/m/diffusion_models/${r.files.base.file}", text_encoder: "/m/text_encoders/${r.files.text_encoder.file}",
-        vae: "/m/vae/${r.files.vae.file}", tokenizer, upscaler: "/e/${r.files.upscaler.file}", loras: [],
+        vae: "/m/vae/${r.files.vae.file}", tokenizer, upscaler: "/e/${r.files.upscaler.file}", face_model: "/m/detectors/face_yolov8n.safetensors", loras: [],
     }
 }
 
@@ -275,6 +275,34 @@ test "a refined picture gets a second pass, and only where the recipe can" {
     let zj = job_for(z)
     zj.refine = true
     assert (wrong_with(z, zj) ?? "").contains("cannot refine") && !takes_json(z).contains("refine") && takes_json(r).contains("\"refineSteps\":10")
+}
+
+test "the faces are drawn again after the upscaler, and the facts have their boxes" {
+    let r = test_recipe("moss_image")
+    let j = job_for(r)
+    j.refine_face = true
+    assert wrong_with(r, j).is_none() && output_size(j) == (1664, 2432)
+    let s = match script_of(j, r, test_paths(r), tune_of("merge")) { .Ok(x) => x, .Err(_) => "" }
+    // Ten steps drawn from 0.35 are the last ten of 28.
+    assert s.contains("fn draw_face(") && s.contains("whole = upscale(") && s.contains("load_detector(\"/m/detectors/face_yolov8n.safetensors\")") && s.contains("steps = 28, first = 18,")
+    let back = match job_text(job_to_json(j)) { .Ok(b) => b.0, .Err(_) => default_job() }
+    assert back.refine_face && back.face_model == "face_yolov8n.safetensors" && back.face_strength == 0.35 && back.face_steps == 10
+    let ran = "{\"faceSeconds\":2.61,\"facesDrawn\":[[1,2,3,4]],\"facesFound\":[[1,2,3,4],[5,6,700,800]],\"stepSeconds\":[]}"
+    let facts = facts_of(r, j, tune_of("merge"), "e", "[]", ran, 1.0, false, Ready { files: [], note: "" }, "{}")
+    assert facts.contains("\"found\":[[1,2,3,4],[5,6,700,800]],\"drawn\":[[1,2,3,4]],\"seconds\":2.61}")
+    let none = facts_of(r, j, tune_of("merge"), "e", "[]", "{\"faceSeconds\":0.21,\"facesDrawn\":[],\"facesFound\":[],\"stepSeconds\":[]}", 1.0, false, Ready { files: [], note: "" }, "{}")
+    assert none.contains("\"found\":[],\"drawn\":[],\"seconds\":0.21}")
+    assert steps_so_far(j, 1, 25) == (25, 35) && steps_so_far(j, 2, 3) == (28, 35) && steps_so_far(j, 3, 10) == (45, 45)
+    j.refine = true
+    assert steps_so_far(j, 2, 1) == (26, 45) && steps_so_far(j, 3, 1) == (36, 45)
+    j.refine_face = false
+    assert steps_so_far(j, 2, 10) == (35, 35)
+    j.refine_face = true
+    j.face_model = "../x.safetensors"
+    assert (wrong_with(r, j) ?? "").contains("face model")
+    let zj = job_for(test_recipe("z_image"))
+    zj.refine_face = true
+    assert (wrong_with(test_recipe("z_image"), zj) ?? "").contains("cannot refine faces")
 }
 
 test "steady cfg stays to the last step" {
