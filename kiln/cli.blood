@@ -1,0 +1,247 @@
+/// One table of options for each verb, one strict parser, and the job a verb's flags make.
+namespace kiln
+
+pub struct Opt { name: str, value: bool, many: bool, job: bool }
+
+pub struct Given { name: str, value: str }
+
+pub struct Parsed { given: Vec<Given>, words: Vec<str> }
+
+priv fn opt(name: str, value: bool, many: bool, job: bool) -> Opt { Opt { name: name.clone(), value, many, job } }
+
+/// Every verb this build knows, internal ones included.
+pub fn is_verb(verb: str) -> bool {
+    for v in ["draw", "run", "upscale", "wait", "status", "stop", "warm", "sheet", "setup", "doctor", "recipes", "feedback", "bench", "help", "ready", "work", "join"] {
+        if verb == v { return true }
+    }
+    false
+}
+
+/// The verbs `kiln help` names.
+pub fn help_verbs() -> Vec<str> {
+    let out: Vec<str> = ["draw", "run", "upscale", "wait", "status", "stop", "warm", "sheet", "setup", "doctor", "recipes", "feedback", "bench", "help"]
+    out
+}
+
+fn options_of(verb: str) -> Vec<Opt> {
+    if verb == "draw" {
+        let out: Vec<Opt> = [
+            opt("--dir", true, false, false), opt("--json", false, false, false), opt("--label", true, false, false), opt("--detach", false, false, false),
+            opt("--negative", true, false, true), opt("--recipe", true, false, true), opt("--base", true, false, true), opt("--text-encoder", true, false, true),
+            opt("--vae", true, false, true), opt("--width", true, false, true), opt("--height", true, false, true), opt("--steps", true, false, true),
+            opt("--cfg", true, false, true), opt("--cache", true, false, true), opt("--image", true, false, true), opt("--strength", true, false, true),
+            opt("--mask", true, false, true), opt("--edit", true, false, true), opt("--sampler", true, false, true), opt("--scheduler", true, false, true),
+            opt("--seed", true, false, true), opt("--lora", true, true, true), opt("--upscale", false, false, true), opt("--no-upscale", false, false, true),
+            opt("--takes", true, false, true), opt("--priority", true, false, true), opt("--warm", true, false, true), opt("--embed", false, false, true),
+            opt("--private", false, false, true), opt("--why", true, false, true), opt("--id", true, false, true), opt("--preview", false, false, true),
+        ]
+        return out
+    }
+    if verb == "run" {
+        let out: Vec<Opt> = [
+            opt("--dir", true, false, false), opt("--json", false, false, false), opt("--label", true, false, false), opt("--detach", false, false, false),
+            opt("--list", false, false, false), opt("--set", true, true, true), opt("--timeout", true, false, true),
+            opt("--priority", true, false, true), opt("--warm", true, false, true), opt("--embed", false, false, true),
+            opt("--private", false, false, true), opt("--why", true, false, true), opt("--id", true, false, true),
+            opt("--preview", false, false, true),
+        ]
+        return out
+    }
+    if verb == "upscale" {
+        let out: Vec<Opt> = [
+            opt("--dir", true, false, false), opt("--json", false, false, false), opt("--detach", false, false, false),
+            opt("--recipe", true, false, false), opt("--priority", true, false, false), opt("--private", false, false, false),
+        ]
+        return out
+    }
+    if verb == "wait" { return [opt("--dir", true, false, false)] }
+    if verb == "status" { return [opt("--dir", true, false, false), opt("--json", false, false, false)] }
+    if verb == "stop" { return [opt("--dir", true, false, false), opt("--all", false, false, false)] }
+    if verb == "warm" { return [opt("--dir", true, false, false), opt("--recipe", true, false, false), opt("--for", true, false, false)] }
+    if verb == "sheet" {
+        let out: Vec<Opt> = [
+            opt("--dir", true, false, false), opt("--show", true, false, false), opt("--try", true, true, false),
+            opt("--negative", true, false, true), opt("--recipe", true, false, true), opt("--base", true, false, true), opt("--text-encoder", true, false, true),
+            opt("--vae", true, false, true), opt("--width", true, false, true), opt("--height", true, false, true), opt("--steps", true, false, true),
+            opt("--cfg", true, false, true), opt("--cache", true, false, true), opt("--sampler", true, false, true), opt("--scheduler", true, false, true),
+            opt("--seed", true, false, true), opt("--upscale", false, false, true), opt("--no-upscale", false, false, true),
+            opt("--priority", true, false, true), opt("--warm", true, false, true), opt("--embed", false, false, true), opt("--why", true, false, true),
+        ]
+        return out
+    }
+    if verb == "setup" { return [opt("--dir", true, false, false), opt("--replace", false, false, false)] }
+    if verb == "doctor" { return [opt("--dir", true, false, false), opt("--json", false, false, false)] }
+    if verb == "recipes" { return [opt("--dir", true, false, false), opt("--json", false, false, false)] }
+    if verb == "feedback" {
+        return [opt("--dir", true, false, false), opt("--kind", true, false, false), opt("--text", true, false, false), opt("--job", true, false, false), opt("--test", false, false, false)]
+    }
+    if verb == "bench" {
+        return [opt("--dir", true, false, false), opt("--name", true, false, false), opt("--candidate", true, false, false), opt("--control", true, false, false), opt("--pairs", true, false, false), opt("--anyway", false, false, false)]
+    }
+    if verb == "help" { return [opt("--dir", true, false, false)] }
+    if verb == "ready" || verb == "work" || verb == "join" { return [opt("--dir", true, false, false)] }
+    []
+}
+
+pub fn distance(a: str, b: str) -> u64 {
+    let prev: Vec<u64> = []
+    for j in 0..=b.len() { prev.push(j) }
+    for i in 1..=a.len() {
+        let cur: Vec<u64> = [i]
+        for j in 1..=b.len() {
+            let cost: u64 = if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+            let del = prev[j] + 1
+            let ins = cur[j - 1] + 1
+            let sub = prev[j - 1] + cost
+            cur.push(std.num.min(std.num.min(del, ins), sub))
+        }
+        prev = cur
+    }
+    prev[b.len()]
+}
+
+/// The closest word to what was typed, among the words this verb takes.
+pub fn nearest(word: str, choices: Vec<str>) -> Option<str> {
+    let best: Option<str> = .None
+    let best_d: u64 = std.u64.MAX
+    for c in choices {
+        let d = distance(word, c)
+        if d < best_d { best_d = d; best = .Some(c.clone()) }
+    }
+    best
+}
+
+/// Reads every option of one verb. Unknown, repeated (unless many), and valueless options are errors.
+pub fn parse(verb: str, args: Vec<str>) -> Result<Parsed, str> {
+    let opts = options_of(verb)
+    let given: Vec<Given> = []
+    let words: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let tok: str = args.get_cloned(i) ?? ""
+        if tok.starts_with("-") && tok != "-" {
+            let at: Option<u64> = .None
+            let j: u64 = 0
+            while j < opts.len() {
+                if opts[j].name == tok { at = .Some(j) }
+                j += 1
+            }
+            let .Some(k) = at else {
+                let names: Vec<str> = []
+                for o in opts { names.push(o.name.clone()) }
+                return .Err(match nearest(tok, names) {
+                    .Some(near) => "unknown option $tok; did you mean $near?",
+                    .None => "unknown option $tok",
+                })
+            }
+            let name: str = opts[k].name.clone()
+            if !opts[k].many {
+                for n in 0..given.len() {
+                    if given[n].name == name { return .Err("option $name is given twice") }
+                }
+            }
+            i += 1
+            if opts[k].value {
+                if i >= args.len() { return .Err("option $name needs a value") }
+                let val: str = args.get_cloned(i) ?? ""
+                if val.starts_with("--") { return .Err("option $name needs a value") }
+                given.push(Given { name, value: val })
+                i += 1
+            } else {
+                given.push(Given { name, value: "1" })
+            }
+        } else {
+            words.push(tok.clone())
+            i += 1
+        }
+    }
+    .Ok(Parsed { given, words })
+}
+
+pub fn has(p: Parsed, name: str) -> bool {
+    for g in p.given { if g.name == name { return true } }
+    false
+}
+
+pub fn one(p: Parsed, name: str) -> Option<str> {
+    for g in p.given { if g.name == name { return .Some(g.value.clone()) } }
+    .None
+}
+
+pub fn many(p: Parsed, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in p.given { if g.name == name { out.push(g.value.clone()) } }
+    out
+}
+
+/// The first option of `draw` that names a job field.
+pub fn has_job_flag(p: Parsed) -> Option<str> {
+    for o in options_of("draw") { if o.job && has(p, o.name) { return .Some(o.name.clone()) } }
+    .None
+}
+
+fn need_u64(name: str, v: str) -> Result<u64, str> {
+    try { .Ok(std.num.parse_u64(v)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .Err("option $name is a number") }
+}
+
+fn need_f64(name: str, v: str) -> Result<f64, str> {
+    match decimal(v) { .Some(x) => .Ok(x), .None => .Err("option $name is a number") }
+}
+
+/// Builds a job from the flags of `draw` or `sheet`, with the words as its prompt.
+pub fn job_from_flags(dir: str, p: Parsed, prompt: str, fallback_seed: u64) -> Result<Job, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, Engine } {
+    let job = default_job()
+    let set = JobSet {}
+    job.prompt = prompt.clone()
+    if one(p, "--negative") is .Some(v) { job.negative = v }
+    if one(p, "--recipe") is .Some(v) { job.recipe = v }
+    if one(p, "--base") is .Some(v) { job.base = v; set.base = true }
+    if one(p, "--text-encoder") is .Some(v) { job.text_encoder = v; set.text_encoder = true }
+    if one(p, "--vae") is .Some(v) { job.vae = v; set.vae = true }
+    if one(p, "--width") is .Some(v) {
+        match need_u64("--width", v) { .Ok(x) => { job.width = x; set.width = true }, .Err(why) => return .Err(why) }
+    }
+    if one(p, "--height") is .Some(v) {
+        match need_u64("--height", v) { .Ok(x) => { job.height = x; set.height = true }, .Err(why) => return .Err(why) }
+    }
+    if one(p, "--steps") is .Some(v) {
+        match need_u64("--steps", v) { .Ok(x) => { job.steps = x; set.steps = true }, .Err(why) => return .Err(why) }
+    }
+    if one(p, "--cfg") is .Some(v) {
+        match need_f64("--cfg", v) { .Ok(x) => { job.cfg = x; set.cfg = true }, .Err(why) => return .Err(why) }
+    }
+    if one(p, "--cache") is .Some(v) {
+        match need_f64("--cache", v) { .Ok(x) => { job.cache = x; set.cache = true }, .Err(why) => return .Err(why) }
+    }
+    if one(p, "--image") is .Some(v) { job.image = v }
+    if one(p, "--strength") is .Some(v) {
+        match need_f64("--strength", v) { .Ok(x) => { job.strength = x; set.strength = true }, .Err(why) => return .Err(why) }
+    }
+    if one(p, "--mask") is .Some(v) { job.mask = v }
+    if one(p, "--edit") is .Some(v) { job.edit = v }
+    if one(p, "--sampler") is .Some(v) { job.sampler = v; set.sampler = true }
+    if one(p, "--scheduler") is .Some(v) { job.scheduler = v; set.scheduler = true }
+    if one(p, "--seed") is .Some(v) {
+        match need_u64("--seed", v) { .Ok(x) => job.seed = x, .Err(why) => return .Err(why) }
+    }
+    if one(p, "--takes") is .Some(v) {
+        match need_u64("--takes", v) { .Ok(x) => job.takes = x, .Err(why) => return .Err(why) }
+    }
+    if one(p, "--priority") is .Some(v) { job.priority = v }
+    if one(p, "--warm") is .Some(v) { job.warm = v }
+    if one(p, "--why") is .Some(v) { job.why = v }
+    if one(p, "--id") is .Some(v) { job.id = v }
+    if has(p, "--upscale") && has(p, "--no-upscale") { return .Err("--upscale and --no-upscale cannot both be given") }
+    if has(p, "--upscale") { job.upscale = true; set.upscale = true }
+    if has(p, "--no-upscale") { job.upscale = false; set.upscale = true }
+    job.embed = has(p, "--embed")
+    job.private = has(p, "--private")
+    job.preview = has(p, "--preview")
+    for word in many(p, "--lora") {
+        let pair = word.split_once("=") ?? std.text.Pair { before: "", after: "" }
+        if pair.before.is_empty() || pair.after.is_empty() { return .Err("--lora is FILE=STRENGTH") }
+        let .Some(strength) = decimal(pair.after) else { return .Err("--lora is FILE=STRENGTH") }
+        job.loras.push(Lora { file: pair.before, strength })
+    }
+    finish_job(dir, job, set, fallback_seed)
+}

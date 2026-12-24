@@ -1,0 +1,282 @@
+/// Joins the LoRAs of one picture into one file, so the engine does one small job for each layer and not
+/// one for each LoRA. The model and the LoRA files stay as they are, and so does the sum of the corrections.
+///
+/// The engine's fast kernel (`core/cuda/lora.cu`, match_up) wants one BF16 pair for each layer, with a rank
+/// that is a multiple of 8. A file this code does not understand completely is refused; the LoRAs then run
+/// apart.
+namespace kiln
+
+const LAYERS: u64 = 42
+/// Above 256 the fast kernel steps aside, but one large pair still beats many small ones.
+const MOST_RANK: u64 = 1024
+/// Joined sets kept on disk, 0.2 to 0.5 GB each.
+const KEPT_SETS: u64 = 6
+const DIM: u64 = 3072
+
+/// A weight of each layer: `rows` out, `columns` in.
+struct Site { name: str, rows: u64, columns: u64 }
+
+struct Tensor { kind: str, rows: u64, columns: u64, at: u64, size: u64 }
+
+struct Source { path: str, strength: f64, tensors: Map<str, Tensor>, alpha: Option<f64> }
+
+/// The pair of one LoRA for one site. `first` is its first output row: q, k and v are parts of the fused qkv.
+struct Piece { path: str, a: Tensor, b: Tensor, scale: f32, first: u64 }
+
+struct Joined { site: str, rows: u64, columns: u64, rank: u64, pieces: Vec<Piece> }
+
+priv extern service JoinC {
+    fn run(path: [u8], head: [u8], plan: [u8]) -> u32 = "kiln_join_plan";
+    fn bf16(bits: u32) -> u32 = "kiln_join_bf16";
+}
+
+priv fn sites() -> Vec<Site> {
+    [
+        Site { name: "qkv", rows: 3 * DIM, columns: DIM }, Site { name: "o", rows: DIM, columns: DIM },
+        Site { name: "ffn_up_gate", rows: 16_384, columns: DIM }, Site { name: "ffn_down", rows: DIM, columns: 8192 },
+    ]
+}
+
+priv fn read_part(path: str, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, at, size)?
+}
+
+/// "lora_unet_layers_3_proj_ffn_down.lora_up.weight" and "diffusion_model.layers.3.proj.ffn_down.lora_B.weight"
+/// are both "3 ffn_down B".
+pub fn plain_name(name: str) -> Option<str> {
+    let ends: [(str, str); 7] = [
+        (".lora_A.weight", "A"), (".lora_B.weight", "B"), (".lora_down.weight", "A"), (".lora_up.weight", "B"),
+        (".lora_A.default.weight", "A"), (".lora_B.default.weight", "B"), (".alpha", "alpha"),
+    ]
+    for end in ends {
+        if !name.ends_with(end.0) { continue }
+        let flat = name.replace(end.0, "").replace(".", "_")
+        let part = flat.split_once("layers_") ?? std.text.Pair { before: "", after: "" }
+        let known = part.before == "lora_unet_" || part.before == "diffusion_model_" || part.before == "model_diffusion_model_" || part.before == "transformer_" || part.before.is_empty()
+        let two = part.after.split_once("_proj_") ?? std.text.Pair { before: "", after: "" }
+        if !known || two.before.is_empty() { return .None }
+        return .Some("${two.before} ${two.after} ${end.1}")
+    }
+    .None
+}
+
+/// Reads the header of a safetensors file. An error says which name is not understood.
+priv fn source_of(path: str, strength: f64) -> Result<Source, str> needs { std.sys.Fs } {
+    let read: Option<(u64, std.json.Value)> = try {
+        let size = std.bytes.load_u64_le(read_part(path, 0, 8)?, 0)
+        if size > 100_000_000 { .None } else { .Some((8 + size, std.json.Value.parse_bytes(read_part(path, 8, size)?)?)) }
+    } catch { std.sys.IoError { .. } | std.json.Bad { .. } => .None }
+    let .Some((start, header)) = read else { return .Err("not a safetensors file") }
+    let tensors: Map<str, Tensor> = Map.new()
+    let alpha: Option<f64> = .None
+    let .Object { keys, values } = header else { return .Err("an odd header") }
+    for i in 0..keys.len() {
+        let key: str = keys.get(i).clone()
+        let v = values.get(i)
+        if key == "__metadata__" {
+            if v.get_view("alpha") is .Some(a) { alpha = decimal(a.as_str() ?? "") }
+            continue
+        }
+        let .Some(name) = plain_name(key) else { return .Err("it has $key") }
+        let dims: Vec<u64> = []
+        if v.get_view("shape") is .Some(shape) { while shape.at_view(dims.len()) is .Some(n) { dims.push(n.as_u64() ?? 0) } }
+        let from: u64 = 0
+        let to: u64 = 0
+        if v.get_view("data_offsets") is .Some(o) {
+            if o.at_view(0) is .Some(n) { from = n.as_u64() ?? 0 }
+            if o.at_view(1) is .Some(n) { to = n.as_u64() ?? 0 }
+        }
+        let kind: str = match v.get_view("dtype") { .Some(d) => d.as_str() ?? "", .None => "" }
+        let width: u64 = if kind == "F32" { 4 } else if kind == "BF16" || kind == "F16" { 2 } else { 0 }
+        let rows: u64 = if dims.is_empty() { 1 } else { dims[0] }
+        let columns: u64 = if dims.len() < 2 { 1 } else { dims[1] }
+        if width == 0 || dims.len() > 2 || to < from || to - from != rows * columns * width { return .Err("$key has an odd type or shape") }
+        tensors.insert(name, Tensor { kind, rows, columns, at: start + from, size: to - from })
+    }
+    .Ok(Source { path: path.clone(), strength, tensors: move tensors, alpha })
+}
+
+priv fn number_at(bytes: [u8], kind: str, i: u64) -> f32 {
+    if kind == "BF16" { return std.f32.from_bits(std.bytes.load_u16_le(bytes, i * 2).to_u32() << 16) }
+    if kind == "F16" { return std.f16.from_bits(std.bytes.load_u16_le(bytes, i * 2)).to_f32() }
+    std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))
+}
+
+/// Finds every pair and its place. Each tensor must be used, or the set is refused.
+priv fn plan(sources: Vec<Source>) -> Result<Vec<Joined>, str> needs { std.sys.Fs } {
+    let out: Vec<Joined> = []
+    let used: u64 = 0
+    let all: u64 = 0
+    for s in sources { all += s.tensors.len() }
+    for layer in 0..LAYERS {
+        for site in sites() {
+            let pieces: Vec<Piece> = []
+            let rank: u64 = 0
+            let parts: Vec<(str, u64, u64)> = if site.name == "qkv" { [("qkv", 0, 3 * DIM), ("q", 0, DIM), ("k", DIM, DIM), ("v", 2 * DIM, DIM)] } else { [(site.name.clone(), 0, site.rows)] }
+            for s in sources {
+                for part in parts {
+                    let at = "$layer ${part.0}"
+                    let .Some(a) = s.tensors.lookup("$at A") else { continue }
+                    let .Some(b) = s.tensors.lookup("$at B") else { return .Err("$at has half a pair") }
+                    if a.columns != site.columns || b.rows != part.2 || a.rows != b.columns { return .Err("$at has the wrong shape") }
+                    used += 2
+                    let scale = 1.0
+                    if s.tensors.lookup("$at alpha") is .Some(t) {
+                        let raw: Option<Vec<u8>> = try { .Some(read_part(s.path, t.at, t.size)?) } catch { std.sys.IoError { .. } => .None }
+                        let .Some(bytes) = raw else { return .Err("$at alpha cannot be read") }
+                        scale = number_at(bytes, t.kind, 0).to_f64() / a.rows.to_f64()
+                        used += 1
+                    } else if s.alpha is .Some(v) { scale = v / a.rows.to_f64() }
+                    rank += a.rows
+                    pieces.push(Piece { path: s.path.clone(), a, b, scale: (scale * s.strength).to_f32(), first: part.1 })
+                }
+            }
+            if pieces.is_empty() { continue }
+            let padded = (rank + 7) / 8 * 8
+            if padded > MOST_RANK { return .Err("rank $rank is more than $MOST_RANK") }
+            out.push(Joined { site: "diffusion_model.layers.$layer.proj.${site.name}", rows: site.rows, columns: site.columns, rank: padded, pieces: move pieces })
+        }
+    }
+    if used != all { return .Err("${all - used} tensors belong to no layer") }
+    .Ok(move out)
+}
+
+/// Keeps the checked sources so joining does not read the headers twice.
+priv fn join_prepared(path: str, sources: Vec<Source>) -> Option<str> needs { std.sys.Fs, JoinC } {
+    let joined: Vec<Joined> = match move plan(sources) { .Ok(j) => j, .Err(why) => return .Some(why) }
+    let head: str = "{"
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for j in joined {
+        if at > 0 { head.push(",") }
+        let mid = at + j.rank * j.columns * 2
+        let end = mid + j.rows * j.rank * 2
+        head.push("\"${j.site}.lora_A.weight\":{\"dtype\":\"BF16\",\"shape\":[${j.rank},${j.columns}],\"data_offsets\":[$at,$mid]},\"${j.site}.lora_B.weight\":{\"dtype\":\"BF16\",\"shape\":[${j.rows},${j.rank}],\"data_offsets\":[$mid,$end]}")
+        at = end
+        body.push_str("J\t${j.rows}\t${j.columns}\t${j.rank}\t${j.pieces.len()}\n")
+        for p in j.pieces {
+            let scale = std.f32.to_bits(p.scale).to_u64()
+            body.push_str("P\t${p.path}\t${p.a.kind}\t${p.a.at}\t${p.a.size}\t${p.a.rows}\t${p.a.columns}\t${p.path}\t${p.b.kind}\t${p.b.at}\t${p.b.size}\t${p.b.rows}\t${p.b.columns}\t$scale\t${p.first}\n")
+        }
+    }
+    head.push("}")
+    while head.len() % 8 != 0 { head.push(" ") }
+    let meta = std.bytes.Bytes.new()
+    meta.push_u64_le(head.len())
+    meta.push_str(head)
+    if JoinC.run(path, meta.view_of(), body.view_of()) != 0 { return .Some("cannot write $path") }
+    .None
+}
+
+/// Writes the joined file under a name of its own, then gives it its place, so nobody reads half of one.
+pub fn join_into(path: str, loras: Vec<(str, f64)>) -> Option<str> needs { std.sys.Fs, JoinC } {
+    let sources: Vec<Source> = []
+    for l in loras {
+        match move source_of(l.0, l.1) { .Ok(s) => sources.push(move s), .Err(why) => return .Some(why) }
+    }
+    join_prepared(path, sources)
+}
+
+/// FNV-1a, to name a set of LoRAs.
+@overflow(wrap)
+priv fn short_hash(text: str) -> u64 {
+    let h: u64 = 14_695_981_039_346_656_037
+    for i in 0..text.len() { h = (h ^ text.byte(i).to_u64()) * 1_099_511_628_211 }
+    h
+}
+
+/// The files that stand for a picture's LoRAs: one joined file, made now if it is new, and those that cannot
+/// join. `note` says which and why. `stronger` are LoRA files that joining gives their real strength: for rank 1
+/// with an alpha the engine takes 3072 or 8192 as the rank, so apart they have almost no effect.
+/// `merge_failed`: the engine could not merge them, and drew the picture with them beside the base.
+pub struct Ready { files: Vec<(str, f64)>, note: str, joined: u64 = 0, stronger: Vec<str> = [], merge_failed: bool = false }
+
+priv fn engine_weakens(s: Source) -> bool {
+    for name in s.tensors.keys() {
+        let .Some(t) = s.tensors.lookup(name) else { continue }
+        if name.ends_with(" A") && t.rows == 1 && (s.alpha.is_some() || s.tensors.lookup(name.replace(" A", " alpha")).is_some()) { return true }
+    }
+    false
+}
+
+pub fn ready_loras(dir: str, models: str, loras: Vec<Lora>) -> Ready needs { std.sys.Fs, std.sys.Env, JoinC } {
+    let folder = "$dir/joined"
+    let named: str = ""
+    let note: str = ""
+    let good: Vec<(str, f64)> = []
+    let kept: Vec<Source> = []
+    let apart: Vec<(str, f64)> = []
+    let stronger: Vec<str> = []
+    for l in loras {
+        let weak: bool = false
+        let path: str = match find_file(dir, "loras", l.file.clone()) {
+            .Some(found) => found,
+            .None => "$models/loras/${l.file}",
+        }
+        let fits: Option<str> = match move source_of(path, l.strength) {
+            .Err(why) => .Some(why),
+            .Ok(s) => {
+                weak = engine_weakens(s)
+                let bad: Option<str> = match plan([s.clone()]) { .Err(why) => .Some(why), .Ok(_) => .None }
+                if bad.is_none() { kept.push(s) }
+                bad
+            },
+        }
+        if fits is .Some(why) {
+            note.push("${l.file} runs apart: $why. ")
+            apart.push((path, l.strength))
+            continue
+        }
+        let stamp: str = try { let s = stat_of(path)?; "${s.len} ${s.modified.ns}" } catch {
+            std.sys.IoError { .. } => {
+                note.push("${l.file} went away. ")
+                apart.push((path, l.strength))
+                continue
+            },
+        }
+        named.push("$path $stamp ${l.strength};")
+        good.push((path, l.strength))
+        if weak { stronger.push(l.file.clone()) }
+    }
+    if good.is_empty() { return Ready { files: move apart, note } }
+    let file = "$folder/${short_hash(named)}.safetensors"
+    if !(std.sys.Fs.exists(file) ?? false) {
+        std.sys.Fs.make_dir_all(folder) ?? ()
+        forget_old(folder)
+        if join_prepared(file, kept) is .Some(why) {
+            for g in good { apart.push(g.clone()) }
+            return Ready { files: move apart, note: "$note all run apart: $why" }
+        }
+    }
+    let files: Vec<(str, f64)> = [(file, 1.0)]
+    for a in apart { files.push(a.clone()) }
+    Ready { files: move files, note, joined: good.len(), stronger: move stronger }
+}
+
+priv fn forget_old(folder: str) needs { std.sys.Fs } {
+    let old: Vec<(i64, str)> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        let made: i64 = try { std.sys.Fs.stat("$folder/${e.name}")?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+        old.push((made, e.name.clone()))
+    }
+    old.sort_by { a, b => a.0.cmp(b.0) }
+    if old.len() >= KEPT_SETS { for i in 0..old.len() + 1 - KEPT_SETS { std.sys.Fs.remove("$folder/${old[i].1}") ?? () } }
+}
+
+test "names of both schools, and names that do not belong" {
+    assert plain_name("lora_unet_layers_3_proj_ffn_down.lora_up.weight") == Option.Some("3 ffn_down B")
+    assert plain_name("diffusion_model.layers.41.proj.qkv.lora_A.weight") == Option.Some("41 qkv A")
+    assert plain_name("lora_unet_layers_0_proj_ffn_up_gate.alpha") == Option.Some("0 ffn_up_gate alpha")
+    assert plain_name("diffusion_model.layers.1.proj.o.dora_scale").is_none()
+    assert plain_name("lora_te1_text_model_encoder_layers_0_proj_q.lora_up.weight").is_none()
+}
+
+test "BF16 rounds to the nearest, ties to even" {
+    provide { JoinC } {
+        assert JoinC.bf16(std.f32.to_bits(1.0)) == 0x3f80 && JoinC.bf16(std.f32.to_bits(-2.0)) == 0xc000 && JoinC.bf16(0) == 0
+        assert JoinC.bf16(0x3f80_8000) == 0x3f80 && JoinC.bf16(0x3f81_8000) == 0x3f82
+        assert JoinC.bf16(0x3f80_8001) == 0x3f81
+    }
+}

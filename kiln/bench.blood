@@ -1,0 +1,254 @@
+/// `kiln bench`: is a change faster, and do the pictures hold?
+///
+/// A SPEC is words: `bin=/path/kiln` (another build), `engine=/path` (another engine folder),
+/// `set.KEY=VALUE` (an engine setting), `env.KEY=VALUE` (such as GGML_CUDA_GRAPH_OPT) and
+/// `make.OPTION=VALUE` (an option of `kiln draw`).
+/// A round is one cold picture, then four warm ones, in a worker of its own. Control and candidate take
+/// turns, and every second pair starts with the other one. Each run adds one row to `bench/rows.jsonl`;
+/// rows are only ever added. A change stays when two runs say "faster" and the pictures hold.
+namespace kiln
+
+/// Never change these: rows are comparable only with the same prompts and seeds.
+const PROMPTS: [str; 5] = [
+    "A brass telescope on a balcony at blue hour, city lights far below, 35mm film photo.",
+    "A red fox walking through fresh snow between birches, 35mm film photo.",
+    "A bowl of lemons on a dark wooden table, one shaft of window light, 35mm film photo.",
+    "A potter in her fifties in a linen apron at the wheel, clay on her hands, window light, 50mm photo.",
+    "An old cinema with rows of velvet seats and a glowing blank screen, 35mm film photo.",
+]
+const FIRST_SEED: u64 = 9100
+const STAGES: [str; 6] = ["load", "encode", "draw", "decode", "upscale", "save"]
+/// A difference below this share is noise, whatever the control rounds say.
+const LEAST_GAIN: f64 = 0.02
+/// Half a minute for the card to come back after a round.
+const CARD_LOOKS: u64 = 60
+
+struct Round { side: str, cold: f64, warm: Vec<f64>, stages: Vec<f64>, held_mib: u64, file_mib: u64, vram_mib: u64, pictures: Vec<str> }
+
+/// The number after `mark` in JSON that kiln wrote itself.
+pub fn number_after(text: str, mark: str) -> f64 {
+    let after = (text.split_once(mark) ?? std.text.Pair { before: "", after: "" }).after
+    let end: u64 = 0
+    while end < after.len() && ((after.byte(end) >= '0' && after.byte(end) <= '9') || after.byte(end) == '.' || after.byte(end) == '-') { end += 1 }
+    let digits: str = after[0..end]
+    std.num.parse_f64(digits) ?? 0.0
+}
+
+pub fn median(values: Vec<f64>) -> f64 {
+    if values.is_empty() { return 0.0 }
+    let v = values.clone()
+    v.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let mid = v.len() / 2
+    if v.len() % 2 == 1 { v[mid] } else { (v[mid - 1] + v[mid]) / 2.0 }
+}
+
+/// Noise is how far the control rounds lie apart. The candidate must beat its own partner by more than
+/// that in every pair.
+pub fn verdict_of(control: Vec<f64>, candidate: Vec<f64>) -> str {
+    let low = control[0]
+    let high = control[0]
+    for c in control { low = if c < low { c } else { low }; high = if c > high { c } else { high } }
+    let least = median(control) * LEAST_GAIN
+    let noise = if high - low > least { high - low } else { least }
+    let faster: bool = true
+    let slower: bool = true
+    for i in 0..control.len() {
+        if control[i] - candidate[i] <= noise { faster = false }
+        if candidate[i] - control[i] <= noise { slower = false }
+    }
+    if faster { "faster" } else if slower { "slower" } else { "no difference" }
+}
+
+pub fn two(v: f64) -> str {
+    let n = (v * 100.0 + 0.5).to_u64()
+    "${n / 100}.${(n / 10) % 10}${n % 10}"
+}
+
+priv fn listed(values: Vec<f64>) -> str {
+    let out: Vec<str> = []
+    for v in values { out.push(two(v)) }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// The worker of a round has just left, and gpu-cell calls the card leased until its processes are gone.
+priv fn wait_for_card() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for _ in 0..CARD_LOOKS { if card_is_quiet() { return }; std.sys.Clock.sleep(std.time.millis(500)) }
+}
+
+/// Why the machine is too busy to measure on, or `.None`. The disk is only noted in the row: it touches the
+/// cold picture and the saving, and something here reads from it all day.
+priv fn busy_with() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cpu = number_after(read_or_empty("/proc/pressure/cpu"), "avg60=")
+    let free = number_after(read_or_empty("/proc/meminfo").replace(" ", ""), "MemAvailable:")
+    if cpu > 10.0 { return .Some("programs waited for the CPU ${two(cpu)}% of the last minute; the limit is 10%") }
+    if free < 14_500_000.0 { return .Some("${two(free / 1_000_000.0)} GB of memory is free; the bench needs 14.5") }
+    if !card_is_quiet() { return .Some("somebody uses or waits for the GPU") }
+    .None
+}
+
+priv fn with_dot(spec: str, kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in spec.split_whitespace() { if word.starts_with(kind) { out.push(word.replace(kind, "")) } }
+    out
+}
+
+priv fn spec_value(spec: str, kind: str, fallback: str) -> str {
+    let found = with_dot(spec, kind)
+    if found.is_empty() { fallback.clone() } else { found[0].clone() }
+}
+
+priv fn sample(dir: str, mut r: Round, card: bool) needs { Tool } {
+    let pid = read_or_empty("$dir/worker.pid")
+    let place = (read_or_empty("/proc/$pid/cgroup").split_once("::") ?? std.text.Pair { before: "", after: "" }).after.trim()
+    if pid.is_empty() || place.is_empty() { return }
+    let stat = "\n${read_or_empty("/sys/fs/cgroup$place/memory.stat")}"
+    let mib = 1_048_576.0
+    r.held_mib = std.num.max(r.held_mib, ((number_after(stat, "\nanon ") + number_after(stat, "\nshmem ")) / mib).to_u64())
+    r.file_mib = std.num.max(r.file_mib, (number_after(stat, "\nfile ") / mib).to_u64())
+    if !card { return }
+    for line in output_of(["nvidia-smi", "--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"]).lines() {
+        if line.starts_with("$pid,") { r.vram_mib = std.num.max(r.vram_mib, number_after(line, ", ").to_u64()) }
+    }
+}
+
+priv fn round(root: str, side: str, spec: str, n: u64) -> Result<Round, str> needs { Tool } {
+    let dir = "$root/$side-$n"
+    make_folders(dir)
+    let engine = spec_value(spec, "engine=", "${home_dir()}/engine")
+    let _ = output_of(["ln", "-sfn", engine, "$dir/engine"])
+    // Hashes are not part of the measurement; both sides share them.
+    let _ = output_of(["rm", "-rf", "$dir/sha"])
+    std.sys.Fs.make_dir_all("${home_dir()}/sha") ?? ()
+    let _ = output_of(["ln", "-sfn", "${home_dir()}/sha", "$dir/sha"])
+    let base: Vec<str> = ["env", "KILN_DIR=$dir", "KILN_SET=${std.text.join(with_dot(spec, "set."), " ")}"]
+    for pair in with_dot(spec, "env.") { base.push(pair.clone()) }
+    let program = spec_value(spec, "bin=", kiln_bin())
+    // The worker must be the same program as the one that asks.
+    base.push("KILN_BIN=$program")
+    base.push(program)
+    let ids: Vec<str> = []
+    for i in 0..PROMPTS.len() {
+        let argv = base.clone()
+        for w in ["draw", PROMPTS[i], "--seed", "${FIRST_SEED + i}", "--priority", "batch", "--warm", "60s", "--why", "bench", "--detach"] { argv.push(w.clone()) }
+        for w in with_dot(spec, "make.") {
+            let pair = w.split_once("=") ?? std.text.Pair { before: w.clone(), after: "" }
+            argv.push("--${pair.before}")
+            if !pair.after.is_empty() { argv.push(pair.after) }
+        }
+        let id = output_of(argv).trim()
+        if id.is_empty() { return .Err("the $side spec is refused: $spec") }
+        ids.push(id)
+    }
+    let r = Round { side: side.clone(), cold: 0.0, warm: [], stages: [], held_mib: 0, file_mib: 0, vram_mib: 0, pictures: [] }
+    let sums: Vec<Vec<f64>> = []
+    for _ in STAGES { sums.push([]) }
+    for i in 0..ids.len() {
+        let looks: u64 = 0
+        while !exists("$dir/done/${ids[i]}.json") {
+            sample(dir, mut r, looks % 5 == 0)
+            looks += 1
+            if looks > 6000 { return .Err("no picture in 20 minutes") }
+            std.sys.Clock.sleep(std.time.millis(200))
+        }
+        let done = read_or_empty("$dir/done/${ids[i]}.json")
+        if done.contains("\"event\":\"failed\"") { return .Err("a $side picture failed: ${event_str(done, "message")}") }
+        let total = number_after(done, "\"totalSeconds\":")
+        // A worker that gave the card back in the middle starts cold again; that round says nothing.
+        if i > 0 && done.contains("\"cold\":true") { return .Err("somebody else took the GPU during a $side round") }
+        if i == 0 { r.cold = total } else {
+            r.warm.push(total)
+            for s in 0..STAGES.len() { sums[s].push(number_after(done, "\"${STAGES[s]}\":")) }
+        }
+        r.pictures.push("$dir/out/${ids[i]}.png")
+    }
+    for s in sums { r.stages.push(median(s)) }
+    let last = base.clone()
+    last.push("stop")
+    let _ = output_of(last)
+    .Ok(move r)
+}
+
+/// How far the candidate's pictures lie from the control's: "same", "close", or "look" for a person.
+priv fn compare(control: Round, candidate: Round) -> (str, str) needs { Tool } {
+    let eyes = env_or("KILN_EYES", "eyes")
+    let rows: Vec<str> = []
+    let worst: str = "same"
+    for i in 0..control.pictures.len() {
+        let said = output_of([eyes.clone(), "compare", control.pictures[i].clone(), candidate.pictures[i].clone()])
+        if !said.contains("\"ok\":true") { return ("look", "[]") }
+        let ssim = number_after(said, "\"ssim\":")
+        let delta = number_after(said, "\"mean_delta_e\":")
+        rows.push("{\"ssim\":$ssim,\"deltaE\":$delta}")
+        if said.contains("\"psnr_db\":null") { continue }
+        if ssim < 0.95 || delta > 2.0 { worst = "look" } else if worst == "same" { worst = "close" }
+    }
+    (worst, "[${std.text.join(rows, ",")}]")
+}
+
+priv fn round_json(r: Round) -> str {
+    let parts: Vec<str> = []
+    for s in 0..STAGES.len() { parts.push("\"${STAGES[s]}\":${two(r.stages[s])}") }
+    "{\"side\":\"${r.side}\",\"cold\":${two(r.cold)},\"warm\":${listed(r.warm)},\"warmStages\":{${std.text.join(parts, ",")}},\"heldMiB\":${r.held_mib},\"fileCacheMiB\":${r.file_mib},\"vramMiB\":${r.vram_mib}}"
+}
+
+pub fn bench(dir: str, parsed: Parsed) -> u8 needs { Tool, std.sys.Net, std.sys.Poll } {
+    let name = one(parsed, "--name") ?? ""
+    let control = one(parsed, "--control") ?? ""
+    let candidate = one(parsed, "--candidate") ?? ""
+    let pairs: u64 = match one(parsed, "--pairs") {
+        .Some(v) => try { std.num.parse_u64(v)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 },
+        .None => 2,
+    }
+    if name.is_empty() || pairs < 2 || pairs > 6 { wrong("bench needs --name, and --pairs from 2 to 6"); return 2 }
+    let anyway = has(parsed, "--anyway")
+    let busy: str = busy_with() ?? ""
+    if !busy.is_empty() && !anyway { say("not now: $busy. --anyway runs, but proves nothing"); return 3 }
+    let root = "${dir}/bench/${now_ms()}"
+    let rounds: Vec<Round> = []
+    let sides: [Vec<f64>; 2] = [[], []]
+    for p in 0..pairs {
+        for turn in 0..2 {
+            let is_control = (p + turn) % 2 == 0
+            let made = round(root, if is_control { "control" } else { "candidate" }, if is_control { control } else { candidate }, p)
+            let r: Round = match move made { .Err(why) => { wrong(why); return 1 }, .Ok(r) => r }
+            say("${r.side} ${p + 1}: first ${two(r.cold)} s, then ${two(median(r.warm))} s; ${r.held_mib} MiB held, ${r.vram_mib} MiB VRAM")
+            let side: u64 = if is_control { 0 } else { 1 }
+            sides[side].push(median(r.warm))
+            rounds.push(move r)
+        }
+        wait_for_card()
+        if busy_with() is .Some(why) { busy = why }
+    }
+    let pictures = compare(rounds[0], rounds[1])
+    let speed = if busy.is_empty() { verdict_of(sides[0], sides[1]) } else { "not quiet" }
+    let lines: Vec<str> = []
+    for r in rounds { lines.push(round_json(r)) }
+    let row = "{\"at\":\"${std.time.format_rfc3339(std.sys.Clock.wall())}\",\"name\":${std.json.encode(name)},\"kiln\":\"$VERSION\",\"engine\":${std.json.encode(read_or_empty("${home_dir()}/engine/version").trim())},\"control\":${std.json.encode(control)},\"candidate\":${std.json.encode(candidate)},\"cpuWait\":${two(number_after(read_or_empty("/proc/pressure/cpu"), "avg300="))},\"diskWait\":${two(number_after(read_or_empty("/proc/pressure/io"), "avg300="))},\"verdict\":\"$speed\",\"busy\":${std.json.encode(busy)},\"pictures\":\"${pictures.0}\",\"controlWarm\":${listed(sides[0])},\"candidateWarm\":${listed(sides[1])},\"compared\":${pictures.1},\"rounds\":[${std.text.join(lines, ",")}]}"
+    let file = env_or("KILN_BENCH_ROWS", "${dir}/bench/rows.jsonl")
+    let before = read_or_empty(file)
+    append(file, "$row\n")
+    print("$name: $speed; pictures: ${pictures.0}; control ${two(median(sides[0]))} s, candidate ${two(median(sides[1]))} s")
+    if speed == "faster" && pictures.0 != "look" {
+        let wins: u64 = 1
+        for line in before.lines() {
+            if line.contains("\"name\":${std.json.encode(name)}") && line.contains("\"candidate\":${std.json.encode(candidate)}") && line.contains("\"verdict\":\"faster\"") && !line.contains("\"pictures\":\"look\"") { wins += 1 }
+        }
+        print(if wins >= 2 { "keep it: faster in $wins runs" } else { "run it once more before it stays" })
+    }
+    if pictures.0 == "look" { print("look at the pictures in $root before you keep anything") }
+    0
+}
+
+test "a median, and a verdict that needs more than noise in every pair" {
+    assert median([3.0, 1.0, 2.0]) == 2.0 && median([1.0, 2.0]) == 1.5
+    assert verdict_of([7.0, 7.2], [6.0, 6.1]) == "faster"
+    assert verdict_of([7.0, 7.2], [6.9, 6.1]) == "no difference"
+    assert verdict_of([7.0, 8.5], [6.0, 7.2]) == "no difference"
+    assert verdict_of([7.0, 7.0], [7.1, 7.1]) == "no difference"
+    assert verdict_of([7.0, 7.2], [8.0, 8.1]) == "slower"
+}
+
+test "numbers out of our own JSON" {
+    assert number_after("{\"a\":1,\"load\":0.25,\"b\":2}", "\"load\":") == 0.25
+    assert number_after("nothing", "\"load\":") == 0.0
+}

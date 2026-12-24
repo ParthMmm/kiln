@@ -1,0 +1,58 @@
+# version: 0.0.0
+# Z-Image-Turbo with the Fun-ControlNet Union 2.1 lite model.
+
+var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
+    model_path = "models/diffusion_models/z_image_turbo-Q4_K.gguf"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
+    text_path = "models/text_encoders/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+    # @input {"type":"model","label":"VAE","category":"vae"}
+    vae_path = "models/vae/ae.safetensors"
+    # @input {"type":"model","label":"ControlNet","category":"controlnet"}
+    controlnet_path = "models/controlnet/Z-Image-Turbo-Fun-Controlnet-Union-2.1-lite-2602-8steps.safetensors"
+
+    # @input {"type":"image","label":"Control image"}
+    input_path = "input/control.png"
+    # @output {"label":"Output image","compare":"input_path"}
+    output_path = "output/z-image-controlnet_%05d.png"
+
+    # @input {"type":"textarea","label":"Prompt"}
+    prompt = "A stone cottage with a steep triangular roof, a chimney, two square windows and a door, a round sun in the sky, a tree beside it, a path leading to the door, golden hour photograph"
+
+    # @input {"type":"integer","label":"Seed"}
+    seed = 42
+    # @input {"type":"integer","label":"Width"}
+    width = 1024
+    # @input {"type":"integer","label":"Height"}
+    height = 1024
+    # @input {"type":"integer","label":"Steps","min":1}
+    steps = 8
+    # @input {"type":"number","label":"Control strength"}
+    strength = 0.8
+}
+
+fn control_hint(vae, image, rng) {
+    encoded = vae_encode(vae, image, rng = rng, posterior = "mode")
+    latent = vae_to_dit_latents(vae, encoded)
+    return tensor::pad(latent, [0, 0, 0, 0, 0, 17])
+}
+
+fn main() {
+    model = load_dit(model_path, family = "z_image", params_backend = "cpu")
+    text = load_text_encoder(text_path, family = "z_image", params_backend = "cpu")
+    vae = load_vae(vae_path, family = "z_image", params_backend = "cpu")
+    control = controlnet::load(controlnet_path, family = "z_image")
+    picture = tensor::interpolate(image::load(input_path), size = [width, height], axes = [1, 2])
+    rng = make_rng("cuda", seed = seed)
+    hint = control_hint(vae, picture, rng)
+    condition = controlnet::apply(encode_prompt(text, prompt, width = width, height = height),
+                                  control, hint, strength = strength)
+    base = tensor::zeros(latent_shape(vae, width = width, height = height))
+    predict = predictor(model, condition)
+    sigmas = make_sigmas(predict, latent = base, scheduler = "discrete", steps = steps)
+    start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    latent = sample(start, sigmas, predict = predict, method = "euler", rng = rng)
+    image = vae_decode(vae, dit_to_vae_latents(vae, latent))
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
+}

@@ -1,0 +1,425 @@
+/// `kiln setup`, `kiln doctor` and `kiln recipes`.
+namespace kiln
+
+struct DocCheck { name: str, ok: bool, detail: str, fix: str }
+
+priv fn setup_out(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+priv fn setup_err(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("kiln: $text") }
+
+priv fn setup_exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn setup_size(path: str) -> Option<u64> needs { std.sys.Fs } {
+    try { .Some(stat_of(path)?.len) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn setup_run(argv: Vec<str>) -> (i64, str, str) needs { std.sys.Process } {
+    setup_run_stream(argv, false)
+}
+
+priv fn setup_run_stream(argv: Vec<str>, inherit_err: bool) -> (i64, str, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    if inherit_err { cmd.stderr = .Inherit }
+    try {
+        let got = std.sys.Process.run_status(cmd)?
+        let code: i64 = match got.status { .Code(c) => c.to_i64(), _ => -1 }
+        (code, got.stdout.clone(), got.stderr.clone())
+    } catch { std.sys.IoError { .. } => (-1, "", "") }
+}
+
+priv fn setup_sha256(path: str) -> Option<str> needs { std.sys.Process } {
+    let got = setup_run(["sha256sum", "--", path.clone()])
+    let code = got.0
+    let out = got.1
+    if code != 0 { return .None }
+    let words = out.split(" ").filter { w => !w.is_empty() }
+    if words.len() == 0 || words[0].len() != 64 { return .None }
+    .Some(words[0].clone())
+}
+
+/// `.None` when size and SHA-256 are right, else what is wrong.
+priv fn setup_verify(path: str, f: ModelFile) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(sz) = setup_size(path) else { return .Some("cannot read its size") }
+    if sz != f.bytes { return .Some("size $sz bytes, expected ${f.bytes}") }
+    let .Some(got) = setup_sha256(path) else { return .Some("cannot run sha256sum") }
+    if !f.sha256.is_empty() && got != f.sha256 { return .Some("SHA-256 $got, expected ${f.sha256}") }
+    .None
+}
+
+priv fn setup_free_bytes(path: str) -> Option<u64> needs { std.sys.Fs, std.sys.Process } {
+    let p = path.clone()
+    let tries: u64 = 0
+    while !setup_exists(p) && tries < 64 {
+        let parent: str = try { std.path.parent(p)? } catch { std.NotFound { .. } => break }
+        if parent == p || parent.is_empty() { p = "/"; break }
+        p = parent
+        tries += 1
+    }
+    if p.is_empty() { p = "/" }
+    let got = setup_run(["df", "-Pk", "--", p.clone()])
+    let code = got.0
+    let out = got.1
+    if code != 0 { return .None }
+    let lines = out.lines().filter { l => !l.trim().is_empty() }
+    if lines.len() == 0 { return .None }
+    let cols = lines[lines.len() - 1].split(" ").filter { w => !w.is_empty() }
+    if cols.len() < 4 { return .None }
+    let blocks = try { std.num.parse_u64(cols[3])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some(blocks * 1024)
+}
+
+priv fn setup_model_root(dir: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let env = std.sys.Env.var("KILN_MODELS") ?? ""
+    if !env.is_empty() && setup_exists(env) { return env }
+    "$dir/models"
+}
+
+priv fn setup_target(root: str, f: ModelFile) -> str {
+    if f.folder.is_empty() { "$root/${f.file}" } else { "$root/${f.folder}/${f.file}" }
+}
+
+priv fn setup_parent(path: str) -> str {
+    try { std.path.parent(path)? } catch { std.NotFound { .. } => "." }
+}
+
+priv fn setup_remove(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) ?? () }
+
+priv fn setup_ensure_parent(path: str) needs { std.sys.Fs } {
+    let parent = setup_parent(path)
+    if parent != "." && !parent.is_empty() { std.sys.Fs.make_dir_all(parent) ?? () }
+}
+
+priv fn setup_curl_args(progress: bool, resume: bool, part: str, url: str) -> Vec<str> {
+    let args: Vec<str> = ["curl", "--fail", "--location"]
+    if !progress {
+        args.push("--silent")
+        args.push("--show-error")
+    }
+    if resume {
+        args.push("--continue-at")
+        args.push("-")
+    }
+    args.push("--output")
+    args.push(part.clone())
+    args.push(url.clone())
+    args
+}
+
+pub fn setup(dir: str, p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if p.words.len() > 1 {
+        setup_err("setup takes one recipe name")
+        return 2
+    }
+    let name: str = if p.words.len() == 1 { p.words[0].clone() } else { "moss" }
+    let replace = has(p, "--replace")
+    let recipe: Recipe = match load_recipe(dir, name) {
+        .Err(why) => { setup_err(why); return 2 },
+        .Ok(r) => r,
+    }
+    let models = recipe_models(recipe)
+    let total: u64 = 0
+    let licenses: Vec<str> = []
+    for item in models {
+        total += item.1.bytes
+        if !licenses.contains(item.1.license) { licenses.push(item.1.license.clone()) }
+    }
+    setup_out("recipe $name: total $total bytes, ${models.len()} files")
+    setup_out("licenses: ${std.text.join(licenses, ", ")}")
+    for item in models {
+        let role = item.0.clone()
+        let f = item.1.clone()
+        setup_out("  $role: ${f.file}, ${f.bytes} bytes, ${f.license}")
+    }
+    let root = setup_model_root(dir)
+    let required: u64 = 0
+    for item in models {
+        let f = item.1.clone()
+        let target = setup_target(root, f)
+        let right_size = setup_exists(target) && ((setup_size(target) ?? 0) == f.bytes)
+        if !right_size { required += f.bytes }
+    }
+    let .Some(free) = setup_free_bytes(root) else { setup_err("cannot read the free disk space"); return 1 }
+    if free < required {
+        setup_err("not enough disk space in $root: need $required bytes, $free bytes free")
+        return 1
+    }
+    let progress = std.sys.Stdio.is_tty(2)
+    let failed = false
+    for item in models {
+        let role = item.0.clone()
+        let f = item.1.clone()
+        let target = setup_target(root, f)
+        let part = "$target.part"
+        if setup_exists(target) {
+            let fault = setup_verify(target, f)
+            if fault is .None {
+                setup_out("ok $role ${f.file}: already there")
+                continue
+            }
+            let wrong = fault ?? "wrong"
+            setup_err("$role ${f.file} is wrong ($wrong): $target")
+            if !replace {
+                setup_err("$role ${f.file} was left alone; use --replace to download it again")
+                failed = true
+                continue
+            }
+            if setup_exists(part) { setup_remove(part) }
+        }
+        if f.shipped {
+            let source = "${kiln_home()}/recipes/files/${f.file}"
+            if setup_exists(part) { setup_remove(part) }
+            if !setup_exists(source) {
+                setup_err("shipped ${f.file} is missing from $source")
+                failed = true
+                continue
+            }
+            setup_ensure_parent(target)
+            let copied: bool = try { let _ = std.sys.Fs.copy_file(source, part)?; true } catch { std.sys.IoError { .. } => false }
+            if !copied { setup_err("cannot copy shipped ${f.file} from $source"); failed = true; continue }
+            let fault = setup_verify(part, f)
+            if fault is .None {
+                let moved: bool = try { std.sys.Fs.rename(part, target)?; true } catch { std.sys.IoError { .. } => false }
+                if moved { setup_out("copied $role ${f.file}: $target") } else { setup_err("cannot rename $part to $target"); failed = true }
+                continue
+            }
+            let wrong = fault ?? "wrong"
+            setup_err("shipped ${f.file} is wrong ($wrong): $source")
+            if replace { setup_remove(part) }
+            failed = true
+            continue
+        }
+        if f.url.is_empty() {
+            setup_err("$role ${f.file} has no url in recipe $name")
+            failed = true
+            continue
+        }
+        if setup_exists(part) {
+            if setup_size(part) is .Some(sz) {
+                if sz == f.bytes && setup_verify(part, f) is .None {
+                    setup_ensure_parent(target)
+                    let moved: bool = try { std.sys.Fs.rename(part, target)?; true } catch { std.sys.IoError { .. } => false }
+                    if moved { setup_out("ok $role ${f.file}: $target") } else { setup_err("cannot rename $part to $target"); failed = true }
+                    continue
+                }
+                if sz >= f.bytes {
+                    if replace {
+                        setup_remove(part)
+                    } else {
+                        setup_err("$role ${f.file} has a wrong partial download at $part; use --replace to download it again")
+                        failed = true
+                        continue
+                    }
+                }
+            }
+        }
+        setup_ensure_parent(target)
+        let got = setup_run_stream(setup_curl_args(progress, true, part, f.url), progress)
+        let mut_code = got.0
+        let mut_err = got.2
+        if mut_code != 0 && setup_exists(part) && (mut_code == 33 || std.text.ascii_lower_str(mut_err.trim()).contains("range")) {
+            let again = setup_run_stream(setup_curl_args(progress, false, part, f.url), progress)
+            mut_code = again.0
+            mut_err = again.2
+        }
+        if mut_code != 0 {
+            let why = mut_err.trim()
+            if why.is_empty() { setup_err("download failed for $role ${f.file} (curl exit $mut_code); the partial file is at $part") } else { setup_err("download failed for $role ${f.file}: $why") }
+            failed = true
+            continue
+        }
+        let fault = setup_verify(part, f)
+        if fault is .None {
+            let moved: bool = try { std.sys.Fs.rename(part, target)?; true } catch { std.sys.IoError { .. } => false }
+            if moved { setup_out("downloaded $role ${f.file}: $target") } else { setup_err("cannot rename $part to $target"); failed = true }
+            continue
+        }
+        let wrong = fault ?? "wrong"
+        setup_err("downloaded $role ${f.file} is wrong ($wrong): $part")
+        if replace { setup_remove(part) }
+        failed = true
+    }
+    if failed { 1 } else { 0 }
+}
+
+priv fn doctor_command(name: str) -> bool needs { std.sys.Process } {
+    let got = setup_run(["/bin/sh", "-c", "command -v -- \"$1\" >/dev/null 2>&1", "doctor", name.clone()])
+    let code = got.0
+    code == 0
+}
+
+priv fn doctor_first_u64(text: str) -> Option<u64> {
+    for w in text.split(" ") {
+        let t = w.trim()
+        if t.is_empty() { continue }
+        let got: Option<u64> = try { .Some(std.num.parse_u64(t)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+        if got is .Some(_) { return got }
+    }
+    .None
+}
+
+priv fn doctor_no_card(mut checks: Vec<DocCheck>, why: str) {
+    for name in ["driver", "card", "vram"] {
+        checks.push(DocCheck { name: name.clone(), ok: false, detail: why.clone(), fix: "install the NVIDIA driver with your package manager" })
+    }
+}
+
+pub fn doctor(dir: str, p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if p.words.len() > 1 {
+        setup_err("doctor takes at most one recipe name")
+        return 2
+    }
+    let recipe_name: str = if p.words.len() == 1 { p.words[0].clone() } else { "moss" }
+    let as_json = has(p, "--json")
+    let need_vram_gb: u64 = match load_recipe(dir, recipe_name) { .Ok(r) => r.vram_gb, .Err(_) => 11 }
+    let checks: Vec<DocCheck> = []
+    let engine = "$dir/engine"
+    let lib = "$engine/libstable-diffusion.so"
+    checks.push(DocCheck { name: "engine", ok: setup_exists(lib), detail: if setup_exists(lib) { lib.clone() } else { "missing $lib" }, fix: if setup_exists(lib) { "" } else { "scripts/build-engine.sh" } })
+    for cuda in ["libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13"] {
+        let path = "$engine/$cuda"
+        let there = setup_exists(path)
+        checks.push(DocCheck { name: "cuda:$cuda", ok: there, detail: if there { path.clone() } else { "missing $path" }, fix: if there { "" } else { "scripts/build-engine.sh" } })
+    }
+    if !doctor_command("nvidia-smi") {
+        doctor_no_card(mut checks, "nvidia-smi not found")
+    } else {
+        let got = setup_run(["nvidia-smi", "--query-gpu=name,driver_version,memory.total,memory.free", "--format=csv,noheader,nounits"])
+        let code = got.0
+        let out = got.1
+        let err = got.2
+        let lines = out.lines().filter { l => !l.trim().is_empty() }
+        if code != 0 || lines.len() == 0 {
+            let why = if !err.trim().is_empty() { err.trim() } else { "nvidia-smi failed" }
+            doctor_no_card(mut checks, why)
+        } else {
+            let cols = lines[0].split(",")
+            if cols.len() < 4 {
+                let why = "nvidia-smi gave no card details"
+                doctor_no_card(mut checks, why)
+            } else {
+                let card = cols[0].trim().clone()
+                let driver = cols[1].trim().clone()
+                let total_mib = cols[2].trim().clone()
+                let free_mib = doctor_first_u64(cols[3].trim()) ?? 0
+                checks.push(DocCheck { name: "driver", ok: true, detail: driver, fix: "" })
+                checks.push(DocCheck { name: "card", ok: true, detail: card, fix: "" })
+                if free_mib >= need_vram_gb * 1024 {
+                    checks.push(DocCheck { name: "vram", ok: true, detail: "${free_mib} MiB free of ${total_mib} MiB", fix: "" })
+                } else {
+                    checks.push(DocCheck { name: "vram", ok: false, detail: "${free_mib} MiB free of ${total_mib} MiB, need ${need_vram_gb} GB", fix: "close other programs using the GPU" })
+                }
+            }
+        }
+    }
+    let command_rows: Vec<(str, str)> = [
+        ("flock", "install flock with your package manager"),
+        ("setsid", "install setsid with your package manager"),
+        ("sha256sum", "install sha256sum with your package manager"),
+        ("curl", "install curl with your package manager"),
+    ]
+    for row in command_rows {
+        let there = doctor_command(row.0)
+        checks.push(DocCheck { name: "command:${row.0}", ok: there, detail: if there { "found on PATH" } else { "missing from PATH" }, fix: if there { "" } else { row.1.clone() } })
+    }
+    let recipe_try = load_recipe(dir, recipe_name)
+    let missing_bytes: u64 = 0
+    match recipe_try {
+        .Err(why) => {
+            checks.push(DocCheck { name: "recipe", ok: false, detail: why, fix: "set KILN_HOME to the kiln folder with recipes/$recipe_name.json or add $dir/recipes/$recipe_name.json" })
+        },
+        .Ok(recipe) => {
+            checks.push(DocCheck { name: "recipe", ok: true, detail: recipe_name.clone(), fix: "" })
+            for item in recipe_models(recipe) {
+                let role = item.0.clone()
+                let f = item.1.clone()
+                let check_name = "model:$role"
+                match find_model(dir, f) {
+                    .None => {
+                        if f.shipped {
+                            checks.push(DocCheck { name: check_name, ok: false, detail: "missing ${f.file} (shipped with kiln)", fix: "kiln setup $recipe_name" })
+                        } else {
+                            missing_bytes += f.bytes
+                            checks.push(DocCheck { name: check_name, ok: false, detail: "missing ${f.file}", fix: "kiln setup $recipe_name" })
+                        }
+                    },
+                    .Some(path) => {
+                        let sz = setup_size(path) ?? 0
+                        if sz != f.bytes {
+                            if !f.shipped { missing_bytes += f.bytes }
+                            checks.push(DocCheck { name: check_name, ok: false, detail: "wrong size for ${f.file}: $sz bytes, expected ${f.bytes}", fix: "kiln setup --replace $recipe_name" })
+                        } else {
+                            checks.push(DocCheck { name: check_name, ok: true, detail: path, fix: "" })
+                        }
+                    },
+                }
+            }
+        },
+    }
+    match setup_free_bytes(setup_model_root(dir)) {
+        .None => checks.push(DocCheck { name: "disk", ok: false, detail: "cannot read free space with df", fix: "install df with your package manager" }),
+        .Some(free) => {
+            if free < missing_bytes {
+                checks.push(DocCheck { name: "disk", ok: false, detail: "$free bytes free, need $missing_bytes for the missing files", fix: "free disk space, or set KILN_MODELS to a folder on another disk" })
+            } else {
+                checks.push(DocCheck { name: "disk", ok: true, detail: "$free bytes free", fix: "" })
+            }
+        },
+    }
+    let all_ok = true
+    for c in checks { if !c.ok { all_ok = false } }
+    if as_json {
+        let rows: Vec<str> = []
+        for c in checks {
+            rows.push("{\"name\":${std.json.encode(c.name)},\"ok\":${c.ok},\"detail\":${std.json.encode(c.detail)},\"fix\":${std.json.encode(c.fix)}}")
+        }
+        setup_out("{\"ok\":$all_ok,\"checks\":[${std.text.join(rows, ",")}]}")
+    } else {
+        for c in checks {
+            if c.ok { setup_out("ok ${c.name}: ${c.detail}") } else { setup_out("fix ${c.name}: ${c.detail}; ${c.fix}") }
+        }
+    }
+    if all_ok { 0 } else { 1 }
+}
+
+pub fn recipes(dir: str, p: Parsed) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if p.words.len() > 1 {
+        setup_err("recipes takes at most one recipe name")
+        return 2
+    }
+    let as_json = has(p, "--json")
+    if p.words.len() == 1 {
+        let name = p.words[0].clone()
+        let recipe: Recipe = match load_recipe(dir, name) {
+            .Err(why) => { setup_err(why); return 2 },
+            .Ok(r) => r,
+        }
+        let text = recipe_json(recipe)
+        if as_json {
+            setup_out(text)
+        } else {
+            let pretty: str = try { std.json.format_pretty(text)? } catch { std.json.Bad { .. } => text.clone() }
+            setup_out(pretty)
+        }
+        return 0
+    }
+    let names = recipe_names(dir)
+    if as_json {
+        let rows: Vec<str> = []
+        for name in names {
+            match load_recipe(dir, name) {
+                .Err(why) => { setup_err(why); return 2 },
+                .Ok(r) => rows.push(recipe_json(r)),
+            }
+        }
+        setup_out("[${std.text.join(rows, ",")}]")
+    } else {
+        for name in names {
+            match load_recipe(dir, name) {
+                .Err(why) => { setup_err(why); return 2 },
+                .Ok(r) => setup_out("${name}: ${r.about}"),
+            }
+        }
+    }
+    0
+}

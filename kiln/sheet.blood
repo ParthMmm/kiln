@@ -1,0 +1,165 @@
+/// `kiln sheet`: one prompt and seed, first without a LoRA, then with each LoRA, strength or mix.
+///
+/// The plan is a file, so a sheet can be stopped after any picture and shown again from what is finished.
+namespace kiln
+
+const MOST: u64 = 24
+const COLUMNS: u64 = 5
+/// Measured on 2026-12-22: loading, and the stages besides drawing. Drawing is in `about`.
+const COLD_SECONDS: f64 = 9.0
+const OTHER_SECONDS: f64 = 1.5
+
+@derive(std.Json)
+pub struct Try { id: str, label: str, loras: Vec<Lora> }
+
+/// `again` are the options of `kiln draw` that all pictures share, without the prompt.
+@derive(std.Json)
+struct Plan { id: str, about: f64, again: Vec<str>, tries: Vec<Try> }
+
+/// "A.safetensors=0.2,0.4" is two tries of one LoRA; "A.safetensors=0.4+B.safetensors=0.3" is one mix.
+pub fn tries_of(text: str) -> Result<Vec<Vec<Lora>>, str> {
+    let parts = text.split("+")
+    let mix: Vec<Lora> = []
+    let out: Vec<Vec<Lora>> = []
+    for part in parts {
+        let pair = part.trim().split_once("=") ?? std.text.Pair { before: "", after: "" }
+        let strengths = pair.after.split(",")
+        if parts.len() > 1 && strengths.len() > 1 { return .Err("a mix takes one strength for each LoRA: $text") }
+        for word in strengths {
+            let .Some(strength) = decimal(word.trim()) else { return .Err("--try is FILE=0.2,0.4 or FILE=0.4+FILE=0.3, not $text") }
+            let lora = Lora { file: pair.before.clone(), strength }
+            if parts.len() > 1 { mix.push(move lora) } else { out.push([move lora]) }
+        }
+    }
+    if !mix.is_empty() { out.push(move mix) }
+    .Ok(move out)
+}
+
+pub fn label_of(loras: Vec<Lora>) -> str {
+    if loras.is_empty() { return "no LoRA" }
+    let each: Vec<str> = []
+    for l in loras { each.push("${l.file.replace(".safetensors", "")} ${l.strength}") }
+    std.text.join(each, " + ")
+}
+
+/// Seconds for one warm picture. A LoRA beside the model costs about three quarters of the drawing time again.
+pub fn about(j: Job) -> f64 {
+    let steps = j.steps.to_f64()
+    let draw = if j.cache == 0.0 { steps * 0.333 } else { 2.0 + steps * 0.113 }
+    let area = (j.width * j.height).to_f64() / 1_011_712.0
+    (draw * (1.0 + 0.75 * j.loras.len().to_f64()) + OTHER_SECONDS) * area
+}
+
+/// ImageMagick reads `%` as an escape and drops leading spaces before it reads a label that starts with `@`
+/// as a file name, so such a label gets a backslash before it. Each LoRA of a mix gets a line of its own.
+priv fn plain_label(text: str) -> str {
+    let lines: Vec<str> = []
+    for line in text.replace("\\", "/").split(" + ") {
+        let one = line.replace("%", "%%")
+        lines.push(if one.trim().starts_with("@") { "\\$one" } else { one.clone() })
+    }
+    " ${std.text.join(lines, "\n")}"
+}
+
+/// Draws the sheet from the finished pictures and prints all of it as JSON.
+priv fn show(dir: str, id: str) -> u8 needs { Tool } {
+    let read: Option<Plan> = try { .Some(std.json.decode<Plan>(read_or_empty("$dir/sheets/$id.json"))?) } catch { std.json.Bad { .. } => .None }
+    let .Some(plan) = read else { wrong("there is no sheet $id"); return 2 }
+    let argv: Vec<str> = ["nice", "magick", "montage"]
+    let rows: Vec<str> = []
+    let ready: u64 = 0
+    for t in plan.tries {
+        let done = read_or_empty("$dir/done/${t.id}.json")
+        let ok = event_is_done(done)
+        if ok {
+            for word in ["-label", plain_label(t.label), "$dir/out/${t.id}.png"] { argv.push(word.clone()) }
+            ready += 1
+        }
+        let again = plan.again.clone()
+        for l in t.loras { again.push("--lora"); again.push("${l.file}=${l.strength}") }
+        rows.push("{\"label\":${std.json.encode(t.label)},\"loras\":${std.json.encode(t.loras)},\"again\":${std.json.encode(again)},\"result\":${if done.is_empty() { "null" } else { done }}}")
+    }
+    let path = "$dir/sheets/$id.jpg"
+    if ready > 0 {
+        for word in ["-font", "DejaVu-Sans", "-pointsize", "26", "-tile", "${std.num.min(ready, COLUMNS)}x", "-geometry", "560x820+8+8", "-quality", "90", path.clone()] { argv.push(word.clone()) }
+        let _ = output_of(argv)
+    }
+    let made = ready > 0 && exists(path)
+    print("{\"id\":\"$id\",\"sheet\":${if made { std.json.encode(path) } else { "null" }},\"finished\":$ready,\"of\":${plan.tries.len()},\"aboutSeconds\":${plan.about},\"pictures\":[${std.text.join(rows, ",")}]}")
+    if made { 0 } else { 1 }
+}
+
+pub fn sheet(dir: str, p: Parsed) -> u8 needs { Tool, Engine } {
+    if one(p, "--show") is .Some(id) { return show(dir, id) }
+    let tune: Tune = match tune_now() { .Ok(t) => t, .Err(why) => { say(why); return 2 } }
+    let now = now_ms()
+    let stem = "$now-${std.sys.Process.pid()}"
+    let first: Job = match job_from_flags(dir, p, std.text.join(p.words, " "), now % 1_000_000_007) {
+        .Err(why) => { say(why); return 2 },
+        .Ok(job) => job,
+    }
+    let recipe: Recipe = match load_recipe(dir, first.recipe.clone()) {
+        .Err(why) => { say(why); return 2 },
+        .Ok(r) => r,
+    }
+    let sets: Vec<Vec<Lora>> = [[]]
+    for word in many(p, "--try") {
+        match tries_of(word) {
+            .Err(why) => { say(why); return 2 },
+            .Ok(more) => { for set in more { sets.push(set.clone()) } },
+        }
+    }
+    if sets.len() < 2 || sets.len() > MOST { say("a sheet has 1 to ${MOST - 1} tries besides the picture without a LoRA"); return 2 }
+    let jobs: Vec<Job> = []
+    let tries: Vec<Try> = []
+    let total = if state_of(dir) == "warm" { 0.0 } else { COLD_SECONDS }
+    for n in 0..sets.len() {
+        let job = first.clone()
+        job.id = "$stem-${n / 10}${n % 10}"
+        job.takes = 1
+        job.loras = sets[n].clone()
+        if wrong_with(recipe, job) is .Some(why) { say(why); return 2 }
+        total += about(job)
+        tries.push(Try { id: job.id.clone(), label: label_of(job.loras), loras: job.loras.clone() })
+        jobs.push(move job)
+    }
+    let seconds = (total + 0.5).to_u64()
+    let again: Vec<str> = [
+        "--seed", "${first.seed}", "--width", "${first.width}", "--height", "${first.height}", "--steps", "${first.steps}",
+        "--cfg", "${first.cfg}", "--cache", "${first.cache}", "--priority", first.priority.clone(), "--warm", first.warm.clone(),
+        "--recipe", first.recipe.clone(), "--base", first.base.clone(), "--text-encoder", first.text_encoder.clone(), "--vae", first.vae.clone(),
+        "--sampler", first.sampler.clone(), "--scheduler", first.scheduler.clone(),
+    ]
+    if !first.negative.is_empty() { again.push("--negative"); again.push(first.negative.clone()) }
+    if !first.upscale { again.push("--no-upscale") }
+    if first.embed { again.push("--embed") }
+    if !first.why.is_empty() { again.push("--why"); again.push(first.why.clone()) }
+    match submit(dir, jobs, tune) {
+        .Refused(why) => { say(why); return 2 },
+        .NoWorker(why) => { fail_jobs(dir, jobs, .Engine, why); say(why); return 1 },
+        .Queued => {},
+    }
+    std.sys.Fs.make_dir_all("$dir/sheets") ?? ()
+    std.sys.Fs.write_atomic("$dir/sheets/$stem.json", std.json.encode(Plan { id: stem.clone(), about: seconds.to_f64(), again: move again, tries: tries.clone() })) ?? say("cannot write the plan of the sheet")
+    say("sheet $stem: ${tries.len()} pictures, about $seconds s once the card is free. `kiln stop ID` ends it and keeps what is done")
+    for i in 0..tries.len() {
+        let text = wait_one(dir, tries[i].id) ?? ""
+        if event_is_done(text) { say("${i + 1} of ${tries.len()}: ${tries[i].label}") } else { say("${i + 1} of ${tries.len()}: ${tries[i].label} was not drawn") }
+    }
+    show(dir, stem)
+}
+
+test "a label starting with @ is escaped for ImageMagick" {
+    assert plain_label("@a 0.4") == " \\@a 0.4"
+    assert plain_label("a 0.4 + @b 0.3") == " a 0.4\n\\@b 0.3"
+    assert plain_label("50% a") == " 50%% a"
+}
+
+test "strengths of one LoRA are single tries, a plus is a mix" {
+    let one = match move tries_of("a.safetensors=0.2,0.4") { .Ok(v) => v, .Err(_) => [] }
+    assert one.len() == 2 && one[0].len() == 1 && label_of(one[1]) == "a 0.4"
+    let mix = match move tries_of("a.safetensors=0.4+b.safetensors=0.3") { .Ok(v) => v, .Err(_) => [] }
+    assert mix.len() == 1 && label_of(mix[0]) == "a 0.4 + b 0.3"
+    assert tries_of("a.safetensors=0.4,0.5+b.safetensors=0.3") is .Err(_)
+    assert tries_of("a.safetensors") is .Err(_)
+}

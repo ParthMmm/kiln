@@ -1,0 +1,204 @@
+/// Recipes: what model files a family needs, where they come from, and what is good for them.
+namespace kiln
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct ModelFile {
+    pub file: str
+    pub folder: str
+    pub url: str = ""
+    pub sha256: str
+    pub bytes: u64
+    pub license: str
+    pub shipped: bool = false
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct RecipeFiles {
+    pub base: ModelFile
+    pub text_encoder: ModelFile
+    pub vae: ModelFile
+    pub tokenizer: Option<ModelFile> = .None
+    pub upscaler: ModelFile
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct RecipeDefaults {
+    pub width: u64
+    pub height: u64
+    pub steps: u64
+    pub cfg: f64
+    pub cache: f64
+    pub upscale: bool
+    pub sampler: Option<str> = .None
+    pub scheduler: Option<str> = .None
+    pub shift: Option<f64> = .None
+}
+
+@derive(Copy, std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct RecipeLimits {
+    pub min_steps: u64
+    pub max_steps: u64
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase", deny_unknown_fields)
+pub struct Recipe {
+    pub name: str
+    pub about: str
+    pub family: str
+    pub vram_gb: u64
+    pub files: RecipeFiles
+    pub defaults: RecipeDefaults
+    pub limits: RecipeLimits
+}
+
+priv fn rec_has_control(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return true }
+    }
+    false
+}
+
+priv fn rec_plain_name(s: str, must_exist: bool) -> bool {
+    if must_exist && s.is_empty() { return false }
+    if s.contains("/") || s.contains("\\") || s.contains("..") { return false }
+    !rec_has_control(s)
+}
+
+priv fn rec_url_ok(url: str) -> bool {
+    if url.starts_with("https://") { return true }
+    url == "http://127.0.0.1" || url.starts_with("http://127.0.0.1/") || url.starts_with("http://127.0.0.1:")
+}
+
+priv fn rec_check_model(recipe_name: str, role: str, f: ModelFile) -> Result<(), str> {
+    if !rec_plain_name(f.file, true) {
+        return .Err("recipe $recipe_name: files.$role.file is not a plain name")
+    }
+    if !rec_plain_name(f.folder, false) {
+        return .Err("recipe $recipe_name: files.$role.folder is not a plain name")
+    }
+    if f.url.is_empty() {
+        if !f.shipped { return .Err("recipe $recipe_name: missing field \"url\" in files.$role") }
+    } else if !rec_url_ok(f.url) {
+        return .Err("recipe $recipe_name: files.$role.url must start with https://")
+    }
+    .Ok(())
+}
+
+pub fn recipe_from_text(text: str, wanted: str) -> Result<Recipe, str> {
+    let got: Option<Recipe> = try { .Some(std.json.decode<Recipe>(text)?) } catch { e => return .Err("recipe $wanted: ${e.format()}") }
+    let .Some(recipe) = got else { return .Err("recipe $wanted: not valid JSON") }
+    match rec_check_model(wanted, "base", recipe.files.base) { .Ok(_) => (), .Err(why) => return .Err(why) }
+    match rec_check_model(wanted, "textEncoder", recipe.files.text_encoder) { .Ok(_) => (), .Err(why) => return .Err(why) }
+    match rec_check_model(wanted, "vae", recipe.files.vae) { .Ok(_) => (), .Err(why) => return .Err(why) }
+    match rec_check_model(wanted, "upscaler", recipe.files.upscaler) { .Ok(_) => (), .Err(why) => return .Err(why) }
+    match recipe.files.tokenizer.clone() {
+        .Some(tok) => match rec_check_model(wanted, "tokenizer", tok) { .Ok(_) => (), .Err(why) => return .Err(why) },
+        .None => (),
+    }
+    .Ok(recipe)
+}
+
+pub fn recipe_names(dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let names: Vec<str> = []
+    let home = kiln_home()
+    let shipped = shipped_home()
+    let folders: Vec<str> = ["$dir/recipes", "$home/recipes"]
+    if !shipped.is_empty() && shipped != home { folders.push("$shipped/recipes") }
+    for folder in folders {
+        for e in std.sys.Fs.list(folder) ?? [] {
+            if !e.name.ends_with(".json") { continue }
+            let name = e.name[0..e.name.len() - 5].clone()
+            if name.is_empty() || names.contains(name) { continue }
+            names.push(name)
+        }
+    }
+    names.sort()
+    names
+}
+
+pub fn load_recipe(dir: str, name: str) -> Result<Recipe, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if name.is_empty() || name.contains("/") || name.contains("\\") || name.contains("..") {
+        return .Err("recipe name \"$name\" is not valid")
+    }
+    let home = kiln_home()
+    let shipped = shipped_home()
+    let paths: Vec<str> = ["$dir/recipes/$name.json", "$home/recipes/$name.json"]
+    if !shipped.is_empty() && shipped != home { paths.push("$shipped/recipes/$name.json") }
+    for path in paths {
+        if !(std.sys.Fs.exists(path) ?? false) { continue }
+        let text: str = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => return .Err("recipe $name: cannot read $path"),
+            std.Malformed { .. } => return .Err("recipe $name: $path is not UTF-8"),
+        }
+        return recipe_from_text(text, name)
+    }
+    .Err("there is no recipe \"$name\"")
+}
+
+pub fn find_file(dir: str, folder: str, file: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let sub: str = if folder.is_empty() { "" } else { "/$folder" }
+    let env = std.sys.Env.var("KILN_MODELS") ?? ""
+    if !env.is_empty() {
+        let p = "$env$sub/$file"
+        if std.sys.Fs.exists(p) ?? false { return .Some(p) }
+    }
+    let p = "$dir/models$sub/$file"
+    if std.sys.Fs.exists(p) ?? false { return .Some(p) }
+    .None
+}
+
+pub fn find_model(dir: str, f: ModelFile) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    find_file(dir, f.folder, f.file)
+}
+
+priv fn rec_model_json(m: ModelFile) -> str {
+    let shipped = if m.shipped { ",\"shipped\":true" } else { "" }
+    let url = if m.url.is_empty() { "" } else { ",\"url\":${std.json.encode(m.url)}" }
+    "{\"file\":${std.json.encode(m.file)},\"folder\":${std.json.encode(m.folder)}$url,\"sha256\":${std.json.encode(m.sha256)},\"bytes\":${m.bytes},\"license\":${std.json.encode(m.license)}$shipped}"
+}
+
+priv fn rec_opt_str(key: str, value: Option<str>) -> str {
+    match value {
+        .Some(s) => ",\"$key\":${std.json.encode(s)}",
+        .None => "",
+    }
+}
+
+priv fn rec_opt_f64(key: str, value: Option<f64>) -> str {
+    match value {
+        .Some(x) => ",\"$key\":$x",
+        .None => "",
+    }
+}
+
+pub fn recipe_json(r: Recipe) -> str {
+    let tokenizer = match r.files.tokenizer.clone() {
+        .Some(t) => ",\"tokenizer\":${rec_model_json(t)}",
+        .None => "",
+    }
+    let files = "{\"base\":${rec_model_json(r.files.base)},\"textEncoder\":${rec_model_json(r.files.text_encoder)},\"vae\":${rec_model_json(r.files.vae)}$tokenizer,\"upscaler\":${rec_model_json(r.files.upscaler)}}"
+    let defaults = "{\"width\":${r.defaults.width},\"height\":${r.defaults.height},\"steps\":${r.defaults.steps},\"cfg\":${r.defaults.cfg},\"cache\":${r.defaults.cache},\"upscale\":${r.defaults.upscale}${rec_opt_str("sampler", r.defaults.sampler)}${rec_opt_str("scheduler", r.defaults.scheduler)}${rec_opt_f64("shift", r.defaults.shift)}}"
+    let limits = "{\"minSteps\":${r.limits.min_steps},\"maxSteps\":${r.limits.max_steps}}"
+    "{\"name\":${std.json.encode(r.name)},\"about\":${std.json.encode(r.about)},\"family\":${std.json.encode(r.family)},\"vramGb\":${r.vram_gb},\"files\":$files,\"defaults\":$defaults,\"limits\":$limits,\"takes\":${takes_json(r)}}"
+}
+
+/// The files of a recipe in the order a person reads them.
+pub fn recipe_models(r: Recipe) -> Vec<(str, ModelFile)> {
+    let out: Vec<(str, ModelFile)> = [
+        ("base", r.files.base.clone()),
+        ("textEncoder", r.files.text_encoder.clone()),
+        ("vae", r.files.vae.clone()),
+    ]
+    match r.files.tokenizer.clone() {
+        .Some(tok) => out.push(("tokenizer", tok.clone())),
+        .None => (),
+    }
+    out.push(("upscaler", r.files.upscaler.clone()))
+    out
+}

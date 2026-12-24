@@ -1,0 +1,63 @@
+{
+  "name": "moss",
+  "about": "MOSS Image SFT, int8. Needs about 11 GB of VRAM.",
+  "family": "moss_image",
+  "vramGb": 11,
+  "files": {
+    "base": {
+      "file": "moss_image_sft_int8_convrot.safetensors",
+      "folder": "diffusion_models",
+      "url": "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/diffusion_models/moss_image_sft_int8_convrot.safetensors",
+      "sha256": "b4d1475bc7eeffd7b809e82ea13a1fba1fb85c4e18365af3813722faa5c0fe4f",
+      "bytes": 5413698958,
+      "license": "Apache-2.0"
+    },
+    "textEncoder": {
+      "file": "qwen3.5_9b_w4a8_gptq.safetensors",
+      "folder": "text_encoders",
+      "url": "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/text_encoders/qwen3.5_9b_w4a8_gptq.safetensors",
+      "sha256": "4cc6a1543ad2061806da46f35f90cadb4801dcba246c44782cf42ec0feb6407c",
+      "bytes": 7343591088,
+      "license": "Apache-2.0"
+    },
+    "vae": {
+      "file": "flux2-vae.safetensors",
+      "folder": "vae",
+      "url": "https://huggingface.co/Comfy-Org/MOSS-Image/resolve/main/vae/flux2-vae.safetensors",
+      "sha256": "868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3",
+      "bytes": 336211292,
+      "license": "Apache-2.0"
+    },
+    "tokenizer": {
+      "file": "moss_image_tokenizer.json",
+      "folder": "text_encoders",
+      "url": "https://huggingface.co/OpenMOSS-Team/MOSS-Image-Base/resolve/main/tokenizer/tokenizer.json",
+      "sha256": "06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523",
+      "bytes": 19989325,
+      "license": "Apache-2.0"
+    },
+    "upscaler": {
+      "file": "2xNomosUni_span_merged.safetensors",
+      "folder": "upscale_models",
+      "sha256": "c57df75bb8106eafd71a8b0816e10422c31571bd65109db76e1f89d154edf2bb",
+      "bytes": 1646920,
+      "license": "CC-BY-4.0",
+      "shipped": true
+    }
+  },
+  "defaults": {
+    "width": 832,
+    "height": 1216,
+    "steps": 25,
+    "cfg": 2.0,
+    "cache": 0.8,
+    "upscale": true,
+    "sampler": "er_sde",
+    "scheduler": "discrete",
+    "shift": 5.0
+  },
+  "limits": {
+    "minSteps": 1,
+    "maxSteps": 150
+  }
+}

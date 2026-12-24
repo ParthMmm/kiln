@@ -1,0 +1,366 @@
+/// The job of one picture, its JSON on the wire, and the record of its last event.
+namespace kiln
+
+@derive(std.Json)
+pub struct Lora { file: str, strength: f64 }
+
+/// One picture as `kiln draw` takes it: the contract's names, in one place.
+pub struct Job {
+    id: str = ""
+    prompt: str = ""
+    negative: str = ""
+    recipe: str = "moss"
+    base: str = ""
+    text_encoder: str = ""
+    vae: str = ""
+    width: u64 = 832
+    height: u64 = 1216
+    steps: u64 = 25
+    cfg: f64 = 2.0
+    /// EasyCache reuses a step while the picture changes no more than this; 0 draws every step.
+    cache: f64 = 0.8
+    /// The picture to start from; empty for a drawing from noise.
+    image: str = ""
+    /// How much noise a picture started from is changed, above 0 and at most 1.
+    strength: f64 = 0.6
+    /// White pixels are painted and black pixels are kept.
+    mask: str = ""
+    /// The picture that the prompt changes, for a model that can edit.
+    edit: str = ""
+    sampler: str = "er_sde"
+    scheduler: str = "discrete"
+    seed: u64 = NO_SEED
+    loras: Vec<Lora> = []
+    upscale: bool = true
+    takes: u64 = 1
+    priority: str = "normal"
+    /// How long the models stay loaded after this picture, as "90s", "2m" or "15m"; empty takes the default.
+    warm: str = ""
+    embed: bool = false
+    private: bool = false
+    why: str = ""
+    preview: bool = false
+    /// The script of a `kiln run` job; empty for a drawing.
+    script: str = ""
+    sets: Vec<str> = []
+    timeout: str = ""
+}
+
+/// Which values the caller gave, so the rest can come from the recipe.
+@derive(Copy)
+pub struct JobSet {
+    base: bool = false,
+    text_encoder: bool = false,
+    vae: bool = false,
+    width: bool = false,
+    height: bool = false,
+    steps: bool = false,
+    cfg: bool = false,
+    cache: bool = false,
+    upscale: bool = false,
+    sampler: bool = false,
+    scheduler: bool = false,
+    strength: bool = false,
+}
+
+/// The settings that are not part of the API. The environment names them for a measurement.
+pub struct Tune { lora_mode: str, vram: str, decode_tile: u64, upscale_tile: u64 }
+
+/// The seed of a job that names none; `resolve_job` chooses one.
+pub const NO_SEED: u64 = std.u64.MAX
+
+/// What a picture that was ended on request says.
+pub const STOPPED: str = "stopped on request"
+
+pub fn default_job() -> Job {
+    Job {
+        id: "", prompt: "", negative: "", recipe: "moss", base: BASE.clone(), text_encoder: TEXT_ENCODER.clone(), vae: VAE.clone(),
+        width: 832, height: 1216, steps: 25, cfg: 2.0, cache: 0.8,
+        image: "", strength: 0.6, mask: "", edit: "",
+        sampler: "er_sde", scheduler: "discrete", seed: NO_SEED, loras: [], upscale: true, takes: 1, priority: "normal", warm: "", embed: false, private: false, why: "", preview: false,
+    }
+}
+
+/// `90`, `90s`, `15m` or `2h` in milliseconds, at most two hours.
+pub fn parse_span(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let last = text.byte(text.len() - 1)
+    let unit: u64 = if last == 'm' { 60_000 } else if last == 'h' { 3_600_000 } else { 1000 }
+    let end = if last == 'm' || last == 'h' || last == 's' { text.len() - 1 } else { text.len() }
+    let digits: str = text[0..end]
+    let n = try { std.num.parse_u64(digits)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    if n == 0 || n > 7200 || n * unit > 7_200_000 { .None } else { .Some(n * unit) }
+}
+
+pub fn decimal(text: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// The job as the contract's JSON: the same names as the options.
+pub fn job_to_json(j: Job) -> str {
+    let loras: Vec<str> = []
+    for l in j.loras {
+        loras.push("{\"file\":${std.json.encode(l.file)},\"strength\":${l.strength}}")
+    }
+    if !j.script.is_empty() {
+        let sets: Vec<str> = []
+        for s in j.sets { sets.push(std.json.encode(s)) }
+        return "{\"id\":${std.json.encode(j.id)},\"script\":${std.json.encode(j.script)},\"sets\":[${std.text.join(sets, ",")}],\"timeout\":${std.json.encode(j.timeout)},\"priority\":${std.json.encode(j.priority)},\"warm\":${std.json.encode(j.warm)},\"embed\":${j.embed},\"private\":${j.private},\"why\":${std.json.encode(j.why)},\"preview\":${j.preview}}"
+    }
+    "{\"id\":${std.json.encode(j.id)},\"prompt\":${std.json.encode(j.prompt)},\"negative\":${std.json.encode(j.negative)},\"recipe\":${std.json.encode(j.recipe)},\"base\":${std.json.encode(j.base)},\"textEncoder\":${std.json.encode(j.text_encoder)},\"vae\":${std.json.encode(j.vae)},\"width\":${j.width},\"height\":${j.height},\"steps\":${j.steps},\"cfg\":${j.cfg},\"cache\":${j.cache},\"image\":${std.json.encode(j.image)},\"strength\":${j.strength},\"mask\":${std.json.encode(j.mask)},\"edit\":${std.json.encode(j.edit)},\"sampler\":${std.json.encode(j.sampler)},\"scheduler\":${std.json.encode(j.scheduler)},\"seed\":${j.seed},\"loras\":[${std.text.join(loras, ",")}],\"upscale\":${j.upscale},\"takes\":${j.takes},\"priority\":${std.json.encode(j.priority)},\"warm\":${std.json.encode(j.warm)},\"embed\":${j.embed},\"private\":${j.private},\"why\":${std.json.encode(j.why)},\"preview\":${j.preview}}"
+}
+
+fn job_field_names() -> Vec<str> {
+    let out: Vec<str> = ["id", "prompt", "negative", "recipe", "base", "textEncoder", "vae", "width", "height", "steps", "cfg", "cache", "image", "strength", "mask", "edit", "sampler", "scheduler", "seed", "loras", "upscale", "takes", "priority", "warm", "embed", "private", "why", "preview", "script", "sets", "timeout"]
+    out
+}
+
+fn lora_field_names() -> Vec<str> {
+    let out: Vec<str> = ["file", "strength"]
+    out
+}
+
+/// Reads a job from JSON. A field it does not know, or a value of the wrong type, is an error.
+pub fn job_text(text: str) -> Result<(Job, JobSet), str> {
+    let read: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(all) = read else { return .Err("the job is not valid JSON") }
+    let .Object { keys, values } = all else { return .Err("the job is not a JSON object") }
+    let job = default_job()
+    let set = JobSet {}
+    for i in 0..keys.len() {
+        let key: str = keys.get(i).clone()
+        let v = values.get(i)
+        let fits: bool = match key {
+            "id" => match v.as_str() { .Some(x) => { job.id = x.clone(); true }, .None => false },
+            "prompt" => match v.as_str() { .Some(x) => { job.prompt = x.clone(); true }, .None => false },
+            "negative" => match v.as_str() { .Some(x) => { job.negative = x.clone(); true }, .None => false },
+            "recipe" => match v.as_str() { .Some(x) => { job.recipe = x.clone(); true }, .None => false },
+            "base" => match v.as_str() { .Some(x) => { job.base = x.clone(); set.base = true; true }, .None => false },
+            "textEncoder" => match v.as_str() { .Some(x) => { job.text_encoder = x.clone(); set.text_encoder = true; true }, .None => false },
+            "vae" => match v.as_str() { .Some(x) => { job.vae = x.clone(); set.vae = true; true }, .None => false },
+            "width" => match v.as_u64() { .Some(x) => { job.width = x; set.width = true; true }, .None => false },
+            "height" => match v.as_u64() { .Some(x) => { job.height = x; set.height = true; true }, .None => false },
+            "steps" => match v.as_u64() { .Some(x) => { job.steps = x; set.steps = true; true }, .None => false },
+            "cfg" => match v.as_f64() { .Some(x) => { job.cfg = x; set.cfg = true; true }, .None => false },
+            "cache" => match v.as_f64() { .Some(x) => { job.cache = x; set.cache = true; true }, .None => false },
+            "image" => match v.as_str() { .Some(x) => { job.image = x.clone(); true }, .None => false },
+            "strength" => match v.as_f64() { .Some(x) => { job.strength = x; set.strength = true; true }, .None => false },
+            "mask" => match v.as_str() { .Some(x) => { job.mask = x.clone(); true }, .None => false },
+            "edit" => match v.as_str() { .Some(x) => { job.edit = x.clone(); true }, .None => false },
+            "sampler" => match v.as_str() { .Some(x) => { job.sampler = x.clone(); set.sampler = true; true }, .None => false },
+            "scheduler" => match v.as_str() { .Some(x) => { job.scheduler = x.clone(); set.scheduler = true; true }, .None => false },
+            "seed" => match v.as_u64() { .Some(x) => { job.seed = x; true }, .None => false },
+            "upscale" => match v.as_bool() { .Some(x) => { job.upscale = x; set.upscale = true; true }, .None => false },
+            "takes" => match v.as_u64() { .Some(x) => { job.takes = x; true }, .None => false },
+            "priority" => match v.as_str() { .Some(x) => { job.priority = x.clone(); true }, .None => false },
+            "warm" => match v.as_str() { .Some(x) => { job.warm = x.clone(); true }, .None => false },
+            "embed" => match v.as_bool() { .Some(x) => { job.embed = x; true }, .None => false },
+            "private" => match v.as_bool() { .Some(x) => { job.private = x; true }, .None => false },
+            "why" => match v.as_str() { .Some(x) => { job.why = x.clone(); true }, .None => false },
+            "preview" => match v.as_bool() { .Some(x) => { job.preview = x; true }, .None => false },
+            "script" => match v.as_str() { .Some(x) => { job.script = x.clone(); true }, .None => false },
+            "timeout" => match v.as_str() { .Some(x) => { job.timeout = x.clone(); true }, .None => false },
+            "sets" => {
+                if !v.is_array() { false } else {
+                    let good: bool = true
+                    let n: u64 = 0
+                    while good && v.at_view(n) is .Some(item) {
+                        match item.as_str() {
+                            .Some(x) => job.sets.push(x.clone()),
+                            .None => good = false,
+                        }
+                        n += 1
+                    }
+                    good
+                }
+            },
+            "loras" => {
+                if !v.is_array() { false } else {
+                    let good: bool = true
+                    let n: u64 = 0
+                    while good && v.at_view(n) is .Some(pair) {
+                        let one = match pair {
+                            .Object { keys: lk, values: lv } => {
+                                let file = ""
+                                let strength = 0.0
+                                let has_file: bool = false
+                                let has_strength: bool = false
+                                let ok: bool = true
+                                for j in 0..lk.len() {
+                                    let name: str = lk.get(j).clone()
+                                    let val = lv.get(j)
+                                    if name == "file" {
+                                        match val.as_str() { .Some(x) => { file = x.clone(); has_file = true }, .None => ok = false }
+                                    } else if name == "strength" {
+                                        match val.as_f64() { .Some(x) => { strength = x; has_strength = true }, .None => ok = false }
+                                    } else {
+                                        return .Err(unknown_field("field", name, lora_field_names()))
+                                    }
+                                }
+                                if ok && has_file && has_strength { job.loras.push(Lora { file, strength }); true } else { false }
+                            },
+                            _ => false,
+                        }
+                        if !one { return .Err("the field loras has the wrong type") }
+                        n += 1
+                    }
+                    good
+                }
+            },
+            _ => return .Err(unknown_field("field", key, job_field_names())),
+        }
+        if !fits { return .Err("the field $key has the wrong type") }
+    }
+    .Ok((job, set))
+}
+
+/// Reads a job from JSON and fills what it leaves out from its recipe.
+pub fn job_of(dir: str, text: str) -> Result<Job, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, Engine } {
+    let got = match job_text(text) {
+        .Ok(v) => v,
+        .Err(why) => return .Err(why),
+    }
+    if !got.0.script.is_empty() {
+        let job = resolve_job(got.0, 0)
+        return match wrong_run(job) { .Some(why) => .Err(why), .None => .Ok(job) }
+    }
+    finish_job(dir, got.0, got.1, NO_SEED)
+}
+
+/// Reads a job that was already checked and queued by this build.
+pub fn job_of_stored(dir: str, text: str) -> Result<Job, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let got = match job_text(text) {
+        .Ok(v) => v,
+        .Err(why) => return .Err(why),
+    }
+    let job = resolve_job(got.0, 0)
+    if !job.script.is_empty() {
+        return match wrong_run(job) { .Some(why) => .Err(why), .None => .Ok(job) }
+    }
+    let recipe = match load_recipe(dir, job.recipe.clone()) {
+        .Ok(r) => r,
+        .Err(why) => return .Err(why),
+    }
+    if wrong_with(recipe, job) is .Some(why) { return .Err(why) }
+    .Ok(job)
+}
+
+fn unknown_field(what: str, key: str, choices: Vec<str>) -> str {
+    match nearest(key, choices) {
+        .Some(near) => "unknown $what \"$key\"; did you mean \"$near\"?",
+        .None => "unknown $what \"$key\".",
+    }
+}
+
+/// Fills the values that depend on other fields or on when the job was asked for.
+pub fn resolve_job(job: Job, fallback_seed: u64) -> Job {
+    let out = job.clone()
+    if out.seed == NO_SEED { out.seed = fallback_seed }
+    if out.warm.is_empty() { out.warm = if out.priority == "interactive" { "15m" } else { "2m" } }
+    if !out.script.is_empty() && out.timeout.is_empty() { out.timeout = "30m" }
+    out
+}
+
+@derive(Copy)
+pub enum Kind { Memory, Model, Input, Stopped, Engine }
+
+pub fn kind_name(kind: Kind) -> str {
+    match kind { .Memory => "Memory", .Model => "Model", .Input => "Input", .Stopped => "Stopped", .Engine => "Engine" }
+}
+
+/// The engine's own words can name files, so they only choose the kind.
+pub fn kind_of(error: str) -> Kind {
+    if error == STOPPED { return .Stopped }
+    let e = std.text.ascii_lower_str(error)
+    if e.contains("memory") || e.contains("alloc") { return .Memory }
+    if e.contains("cannot load") || e.contains("model source") || e.contains("lora variant") || e.contains("safetensors") { return .Model }
+    .Engine
+}
+
+pub fn sentence_for(kind: Kind) -> str {
+    match kind {
+        .Memory => "The graphics card has too little free memory for this picture.",
+        .Model => "A model or LoRA file cannot be used.",
+        .Stopped => "The picture was stopped.",
+        .Input => "The settings of this picture are not valid.",
+        .Engine => "The picture engine failed. Its log says why.",
+    }
+}
+
+pub fn event_queued(id: str, ahead: u64) -> str {
+    "{\"event\":\"queued\",\"id\":${std.json.encode(id)},\"ahead\":$ahead}"
+}
+
+pub fn event_started(id: str) -> str {
+    "{\"event\":\"started\",\"id\":${std.json.encode(id)}}"
+}
+
+pub fn event_step(id: str, step: u64, steps: u64, preview: str) -> str {
+    let tail = if preview.is_empty() { "" } else { ",\"preview\":\"$preview\"" }
+    "{\"event\":\"step\",\"id\":${std.json.encode(id)},\"step\":$step,\"steps\":$steps$tail}"
+}
+
+pub fn event_done(j: Job, path: str, seconds: f64, warm: bool, facts: str) -> str {
+    let scale: u64 = if j.upscale { 2 } else { 1 }
+    "{\"event\":\"done\",\"id\":${std.json.encode(j.id)},\"file\":${std.json.encode(path)},\"seed\":${j.seed},\"width\":${j.width * scale},\"height\":${j.height * scale},\"seconds\":$seconds,\"warm\":$warm,\"facts\":$facts}"
+}
+
+pub fn event_failed_why(id: str, kind: Kind, why: str) -> str {
+    "{\"event\":\"failed\",\"id\":${std.json.encode(id)},\"kind\":\"${kind_name(kind)}\",\"message\":${std.json.encode(why)}}"
+}
+
+pub fn event_failed(id: str, kind: Kind) -> str {
+    event_failed_why(id, kind, sentence_for(kind))
+}
+
+fn parse_one(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn event_str(text: str, key: str) -> str {
+    let .Some(v) = parse_one(text) else { return "" }
+    match v.get_view(key) { .Some(x) => (x.as_str() ?? "").clone(), .None => "" }
+}
+
+pub fn event_is_done(text: str) -> bool { event_str(text, "event") == "done" }
+
+/// The files of a done event: a script's `files` array, or a picture's `file`.
+pub fn event_files(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = parse_one(text) else { return out }
+    if v.get_view("files") is .Some(files) {
+        let i: u64 = 0
+        while files.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(s) { out.push(s.clone()) }
+            i += 1
+        }
+        return out
+    }
+    let one = event_str(text, "file")
+    if !one.is_empty() { out.push(one) }
+    out
+}
+
+priv fn append_line(path: str, line: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, line)?
+    } catch { std.sys.IoError { .. } => say("$path took no write") }
+}
+
+/// Writes the last event whole to `done/ID.json`, and the same object plus job and created to the ledger.
+pub fn write_last(dir: str, job: Job, event: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    std.sys.Fs.write_atomic("$dir/done/${job.id}.json", event) ?? say("cannot write the result of ${job.id}")
+    std.sys.Fs.remove("$dir/running/${job.id}.json") ?? ()
+    if !job.private {
+        let created = std.time.format_rfc3339(std.sys.Clock.wall())
+        let open: view str = event[0..event.len() - 1]
+        append_line("$dir/ledger.jsonl", "$open,\"job\":${job_to_json(job)},\"created\":\"$created\"}\n")
+    }
+}
+
+pub fn write_failed(dir: str, job: Job, kind: Kind) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    write_last(dir, job, event_failed(job.id, kind))
+}

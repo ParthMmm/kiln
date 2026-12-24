@@ -1,0 +1,52 @@
+{
+  "name": "flux2-klein-4b",
+  "about": "FLUX.2 [klein] 4B distilled, Q4 GGUF base with Q4_K_M Qwen3-4B text encoder and FLUX.2 VAE. Needs about 6 GB of VRAM.",
+  "family": "flux2_klein",
+  "vramGb": 6,
+  "files": {
+    "base": {
+      "file": "flux-2-klein-4b-Q4_0.gguf",
+      "folder": "diffusion_models",
+      "url": "https://huggingface.co/leejet/FLUX.2-klein-4B-GGUF/resolve/main/flux-2-klein-4b-Q4_0.gguf",
+      "sha256": "d1023499ef3f2f82ff7c50e6778495195c1b6cc34835741778868428111f9ff4",
+      "bytes": 2460378560,
+      "license": "Apache-2.0"
+    },
+    "textEncoder": {
+      "file": "Qwen3-4B-Q4_K_M.gguf",
+      "folder": "text_encoders",
+      "url": "https://huggingface.co/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf",
+      "sha256": "f6f851777709861056efcdad3af01da38b31223a3ba26e61a4f8bf3a2195813a",
+      "bytes": 2497281312,
+      "license": "Apache-2.0"
+    },
+    "vae": {
+      "file": "flux2-vae.safetensors",
+      "folder": "vae",
+      "url": "https://huggingface.co/Comfy-Org/Flux-2-Klein-4B/resolve/main/split_files/vae/flux2-vae.safetensors",
+      "sha256": "868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3",
+      "bytes": 336211292,
+      "license": "Apache-2.0"
+    },
+    "upscaler": {
+      "file": "2xNomosUni_span_merged.safetensors",
+      "folder": "upscale_models",
+      "sha256": "c57df75bb8106eafd71a8b0816e10422c31571bd65109db76e1f89d154edf2bb",
+      "bytes": 1646920,
+      "license": "CC-BY-4.0",
+      "shipped": true
+    }
+  },
+  "defaults": {
+    "width": 1024,
+    "height": 1024,
+    "steps": 4,
+    "cfg": 1.0,
+    "cache": 0.0,
+    "upscale": true,
+    "sampler": "euler",
+    "scheduler": "flux2",
+    "shift": 1.0
+  },
+  "limits": { "minSteps": 1, "maxSteps": 150 }
+}

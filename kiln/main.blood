@@ -1,0 +1,794 @@
+/// The `kiln` command. Jobs are files; a lock on `worker.lock` keeps one worker, and nothing runs when idle.
+///
+/// queue/ID.json -> running/ID.json -> done/ID.json
+namespace kiln
+
+const USAGE: str = """
+kiln draw PROMPT [options]          draw, wait, print the path of each picture
+kiln draw --json                    the job as JSON on standard input, events as JSON lines on standard output
+kiln run SCRIPT.dgl [options]       run an engine script, wait, print the path of each file it saves
+kiln upscale PICTURE... [options]   make existing pictures larger, wait, print the path of each picture
+kiln wait ID...                     wait for detached pictures; prints like draw
+kiln status [--json]                what runs, what waits, whether the models are loaded
+kiln stop ID... | --all             end these pictures, or all of them and the worker
+kiln warm [--recipe NAME] [--for 15m]  load the models now
+kiln sheet PROMPT --try SPEC        one prompt and seed with each LoRA, strength or mix
+kiln setup [RECIPE]                 download and verify what a recipe needs
+kiln doctor [--json]                what is missing on this machine, and the command that fixes it
+kiln recipes [NAME] [--json]        the recipes, or one in full
+kiln feedback                       send a report without prompts, pictures or LoRA names
+kiln bench                          compare two settings on a quiet machine
+kiln help [VERB], kiln --version
+
+Options of draw:
+    --dir DIR  --negative TEXT  --recipe NAME  --base FILE  --text-encoder FILE  --vae FILE
+    --width N  --height N  --steps N  --cfg X  --cache X  --image FILE  --strength X  --mask FILE  --edit FILE
+    --sampler NAME  --scheduler NAME  --seed N
+    --lora FILE=STRENGTH (again for more)  --upscale  --no-upscale  --takes N  --priority interactive|normal|batch
+    --warm 15m  --embed  --private  --why TEXT  --id ID  --detach  --preview  --json  --label TEXT
+"""
+
+/// Longest time for one picture, first load included, before the worker ends itself.
+const PICTURE_SECONDS: u32 = 240
+/// How often the worker looks for a new job; it asks gpu-cell who waits on every tenth look.
+const LOOK_MS: i64 = 100
+/// The card is quiet this long before a worker that gave it back loads 12 GB again.
+const QUIET_LOOKS: u64 = 20
+/// `Engine.run` ended early because somebody at the screen waits.
+const GAVE_WAY: u32 = 2
+
+pub extern service Engine {
+    fn open(lib: [u8], dir: [u8]) -> u32 = "kiln_open";
+    fn run(script: [u8], limit: u32, path: [u8], embed: u32, yield: u32) -> u32 = "kiln_run";
+    fn run_named(script: [u8], models: [u8], named: [u8], limit: u32, path: [u8], embed: u32, yield: u32) -> u32 = "kiln_run_named";
+    fn image_size(path: [u8]) -> u64 = "kiln_image_size";
+    fn run_script(script: [u8], run_dir: [u8], models: [u8], named: [u8], limit: u32, embed: u32, yield: u32) -> u32 = "kiln_run_script";
+    fn check(lib: [u8], script: [u8], err: [u8]) -> u32 = "kiln_check";
+    fn link(target: [u8], link: [u8]) -> u32 = "kiln_symlink";
+    fn guard(port: u32) -> () = "kiln_guard";
+    fn vram(gib: [u8]) -> u32 = "kiln_vram";
+    fn private() -> () = "kiln_private";
+    fn watch(file: [u8], owner: [u8]) -> () = "kiln_watch";
+    fn catch_end() -> () = "kiln_catch_end";
+    fn asked_to_end() -> u32 = "kiln_asked_to_end";
+    fn live(path: [u8]) -> u32 = "kiln_live";
+    fn lives(path: [u8]) -> u32 = "kiln_lives";
+    fn watch_start(dir: [u8], names: [u8]) -> () = "kiln_watch_start";
+    fn watch_wait(ms: u32) -> u32 = "kiln_watch_wait";
+    fn preview_want(on: u32) -> () = "kiln_preview_want";
+    fn unload() -> u32 = "kiln_unload";
+}
+
+bundle Tool = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.is_empty() { fallback.clone() } else { v }
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } { env_or("KILN_DIR", "${env_or("HOME", "/root")}/.local/share/kiln") }
+
+/// The folder above the folder of the running binary: where the recipes and `kiln/start.sh` came with it.
+pub fn shipped_home() -> str needs { std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? ""
+    if exe.is_empty() { return "" }
+    let dir = std.path.parent(exe) ?? exe.clone()
+    std.path.parent(dir) ?? dir
+}
+
+/// Where kiln's program files live: `KILN_HOME`, else the folder above the folder of the running binary.
+pub fn kiln_home() -> str needs { std.sys.Env, std.sys.Process } {
+    let set = std.sys.Env.var("KILN_HOME") ?? ""
+    if !set.is_empty() { return set }
+    shipped_home()
+}
+
+/// The program that runs workers: `KILN_BIN`, else the running binary itself.
+pub fn kiln_bin() -> str needs { std.sys.Env, std.sys.Process } {
+    let set = std.sys.Env.var("KILN_BIN") ?? ""
+    if !set.is_empty() { set } else { std.sys.Process.self_path() ?? "" }
+}
+
+/// A memory limit for start.sh, such as `14G`. Empty takes the default.
+pub fn memory_limit() -> Result<str, str> needs { std.sys.Env } {
+    let set = std.sys.Env.var("KILN_MEMORY") ?? ""
+    if set.is_empty() { return .Ok("14G") }
+    let last = set.byte(set.len() - 1)
+    let has_unit = last == 'K' || last == 'M' || last == 'G' || last == 'T' || last == 'P'
+    let digits: str = if has_unit { set[0..set.len() - 1].clone() } else { set.clone() }
+    let good = !digits.is_empty() && {
+        let ok: bool = true
+        for i in 0..digits.len() {
+            let b = digits.byte(i)
+            if !(b >= '0' && b <= '9') { ok = false }
+        }
+        ok
+    }
+    let n = try { std.num.parse_u64(digits)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    if !good || n == 0 { return .Err("KILN_MEMORY is a size such as 14G") }
+    .Ok(set)
+}
+
+/// The time limit of one picture in seconds. Empty takes the default.
+pub fn picture_seconds() -> Result<u32, str> needs { std.sys.Env } {
+    let set = std.sys.Env.var("KILN_PICTURE_SECONDS") ?? ""
+    if set.is_empty() { return .Ok(PICTURE_SECONDS) }
+    let n = try { std.num.parse_u64(set)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .Err("KILN_PICTURE_SECONDS is a positive number of seconds") }
+    if n == 0 || n > 4_294_967_295 { return .Err("KILN_PICTURE_SECONDS is a positive number of seconds") }
+    .Ok(n.to_u32())
+}
+
+pub fn places(dir: str) -> Places needs { std.sys.Env, std.sys.Fs } {
+    let models = match std.sys.Env.var("KILN_MODELS") { .Some(v) => if v.is_empty() { "$dir/models" } else { v.clone() }, .None => "$dir/models" }
+    Places { dir: dir.clone(), models, engine: if exists("$dir/engine") { "$dir/engine" } else { "${home_dir()}/engine" }, out: "$dir/out" }
+}
+
+pub fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+pub fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("kiln: $text") }
+
+/// An error for the caller, with the line that reports it.
+pub fn wrong(text: str) needs { std.sys.Stdio } {
+    say(text)
+    say("is kiln at fault? kiln feedback --kind bug --text \"what you expected\" [--job ID]")
+}
+
+priv fn print(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+pub fn read_or_empty(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+/// Adds to a file that is never rewritten.
+priv fn append(path: str, line: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        let fd = std.sys.Fs.open(path, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, line)?
+    } catch { std.sys.IoError { .. } => say("$path took no write") }
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Ids in one of the job folders, oldest first: an id starts with its time in milliseconds.
+pub fn ids_in(dir: str, folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("$dir/$folder") ?? [] {
+        if e.name.ends_with(".json") { out.push(e.name.replace(".json", "")) }
+    }
+    out.sort()
+    out
+}
+
+/// The worker ends a picture when this file appears.
+pub fn cancel_file(dir: str, id: str) -> str { "$dir/live/$id.cancel" }
+
+/// Locked by the `kiln draw` that wants the picture, for as long as it lives.
+pub fn live_file(dir: str, id: str) -> str { "$dir/live/$id.lock" }
+
+/// Whoever moves the job file out of the queue owns the job.
+pub fn claim(dir: str, id: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.rename("$dir/queue/$id.json", "$dir/running/$id.json")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Who wants the models loaded, and until when. `now` asks for them before any picture. A script has no recipe to load ahead.
+@derive(std.Json)
+pub struct Stay { until: u64, priority: str, vram: str, now: bool, recipe: str = "moss" }
+
+priv fn stay_of(dir: str) -> Stay needs { std.sys.Fs } {
+    std.json.decode<Stay>(read_or_empty("$dir/stay.json")) ?? Stay { until: 0, priority: "batch", vram: "0", now: false }
+}
+
+/// A later end wins; a shorter wish never cuts a longer one.
+pub fn ask_to_stay(dir: str, s: Stay) needs { std.sys.Fs, std.sys.Stdio } {
+    if s.until < stay_of(dir).until && !s.now { return }
+    let longest = std.num.max(s.until, stay_of(dir).until)
+    std.sys.Fs.write_atomic("$dir/stay.json", std.json.encode(Stay { until: longest, priority: s.priority.clone(), vram: s.vram.clone(), now: s.now, recipe: s.recipe.clone() })) ?? say("cannot write $dir/stay.json")
+}
+
+priv fn fail_running_id(dir: str, id: str, kind: Kind) needs { Tool } {
+    let text = read_or_empty("$dir/running/$id.json")
+    match job_of_stored(dir, text) {
+        .Ok(job) => write_failed(dir, job, kind),
+        .Err(_) => {
+            let bad = default_job()
+            bad.id = id.clone()
+            bad.private = true
+            write_failed(dir, bad, kind)
+        },
+    }
+}
+
+/// Ends a waiting job when two workers in a row did not start, so nobody waits for ever.
+pub fn gives_up(dir: str, id: str) -> bool needs { Tool } {
+    if read_or_empty("$dir/failed").split("\n").len() < 3 || !claim(dir, id) { return false }
+    fail_running_id(dir, id, .Engine)
+    true
+}
+
+/// Starts a worker, or leaves one in line behind the worker that runs now. `start.sh` says how.
+/// Returns why it could not start, or `.None`.
+pub fn kick(dir: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let home = kiln_home()
+    let start = "$home/kiln/start.sh"
+    if !exists(start) { return .Some("there is no $start") }
+    let check = std.sys.argv_command(["sh", "-n", start.clone()])
+    let usable: bool = try { std.sys.Process.run_status(check)?.status is .Code(0) } catch { std.sys.IoError { .. } => false }
+    if !usable { return .Some("cannot run $start") }
+    let marker = "$dir/start.fail"
+    std.sys.Fs.remove(marker) ?? ()
+    // The shell that waits for start.sh must not keep the card of the worker that calls this, so it closes what it inherits.
+    let script = r#"exec setsid --fork sh -c 'for f in /proc/$$/fd/*; do n=${f##*/}; [ "$n" -le 2 ] || eval "exec $n>&-"; done; sh "$1/kiln/start.sh" "$2" "$3"; code=$?; if [ $code != 0 ] && [ $code != 75 ]; then echo "$code" >>"$2/failed"; echo "$code" >"$4"; fi' kiln "$1" "$2" "$3" "$4" >>"$2/worker.log" 2>&1 </dev/null"#
+    let cmd = std.sys.argv_command(["sh", "-c", script, "kiln", home, dir.clone(), kiln_bin(), marker])
+    let started: bool = try { std.sys.Process.run_status(cmd)?.status is .Code(0) } catch { std.sys.IoError { .. } => false }
+    if !started { return .Some("the worker did not start; see $dir/worker.log") }
+    .None
+}
+
+/// Why a start.sh that failed before its worker wrote its error marker, or `.None`.
+pub fn start_failure(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let marker = "$dir/start.fail"
+    if !exists(marker) { return .None }
+    let code = read_or_empty(marker).trim()
+    std.sys.Fs.remove(marker) ?? ()
+    .Some("the worker did not start (exit $code); see $dir/worker.log")
+}
+
+pub fn fail_queued(dir: str, id: str, why: str) needs { Tool } {
+    if !claim(dir, id) { return }
+    match job_of_stored(dir, read_or_empty("$dir/running/$id.json")) {
+        .Ok(job) => write_last(dir, job, event_failed_why(id, .Engine, why)),
+        .Err(_) => { let bad = default_job(); bad.id = id.clone(); bad.private = true; write_last(dir, bad, event_failed_why(id, .Engine, why)) },
+    }
+}
+
+pub fn make_folders(dir: str) needs { std.sys.Fs } {
+    for folder in ["queue", "running", "done", "out", "sha", "live"] { std.sys.Fs.make_dir_all("$dir/$folder") ?? () }
+}
+
+pub enum Submit { Queued, Refused(str), NoWorker(str) }
+
+/// Checks every file of every job first, then queues them all. Returns what is wrong.
+pub fn submit(dir: str, jobs: Vec<Job>, tune: Tune) -> Submit needs { Tool } {
+    make_folders(dir)
+    // Hashes are taken here, before a job waits for the GPU. Each file is read once in its life.
+    for job in jobs {
+        if !job.script.is_empty() { continue }
+        let recipe = match load_recipe(dir, job.recipe.clone()) {
+            .Ok(r) => r,
+            .Err(why) => return .Refused(why),
+        }
+        let paths = match resolve_paths(places(dir), recipe, job) {
+            .Ok(p) => p,
+            .Err(why) => return .Refused(why),
+        }
+        for f in files_of(job, paths) { let _ = sha_of(dir, f.1) }
+    }
+    for job in jobs {
+        let kept: bool = try { std.sys.Fs.write_atomic("$dir/queue/${job.id}.json", job_to_json(job))?; true } catch { std.sys.IoError { .. } => false }
+        if !kept { return .Refused("cannot write to $dir/queue") }
+        let warm_ms = parse_span(job.warm) ?? 0
+        ask_to_stay(dir, Stay { until: now_ms() + warm_ms, priority: job.priority.clone(), vram: tune.vram.clone(), now: false, recipe: if job.script.is_empty() { job.recipe.clone() } else { "" } })
+    }
+    std.sys.Fs.remove("$dir/failed") ?? ()
+    match kick(dir) {
+        .Some(why) => .NoWorker(why),
+        .None => .Queued,
+    }
+}
+
+/// Fails every queued job with `why`, so a worker that cannot start does not leave jobs waiting for ever.
+pub fn fail_jobs(dir: str, jobs: Vec<Job>, kind: Kind, why: str) needs { Tool } {
+    for job in jobs {
+        if claim(dir, job.id) {
+            write_last(dir, job, event_failed_why(job.id, kind, why))
+        }
+    }
+}
+
+/// What a command prints, or "" when it does not start. `argv_command` would drop the output.
+priv fn output_of(argv: Vec<str>) -> str needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { std.sys.arg(mut cmd, argv[i]) }
+    try { std.sys.Process.run_status(cmd)?.stdout.clone() } catch { std.sys.IoError { .. } => { wrong("cannot run ${argv[0]}"); "" } }
+}
+
+/// The SHA-256 of a model file, kept in `sha/` under its name, size and time of change.
+pub fn sha_of(dir: str, path: str) -> str needs { Tool } {
+    let stamp: str = try { let s = stat_of(path)?; "${s.len}-${s.modified.ns}" } catch { std.sys.IoError { .. } => return "" }
+    let parts = path.split("/")
+    let kept = "$dir/sha/${parts[parts.len() - 1]}-$stamp"
+    let known = read_or_empty(kept)
+    if !known.is_empty() { return known }
+    let words = output_of(["sha256sum", "--", path.clone()]).split(" ")
+    if words[0].len() != 64 { return "" }
+    std.sys.Fs.write_atomic(kept, words[0]) ?? ()
+    words[0].clone()
+}
+
+priv fn files_json(dir: str, job: Job, paths: ModelPaths) -> str needs { Tool } {
+    let rows: Vec<str> = []
+    let lora: u64 = 0
+    for f in files_of(job, paths) {
+        let parts = f.1.split("/")
+        let more: str = ""
+        if f.0 == "lora" { more = ",\"strength\":${job.loras[lora].strength}"; lora += 1 }
+        rows.push("{\"role\":\"${f.0}\",\"name\":${std.json.encode(parts[parts.len() - 1])},\"sha256\":\"${sha_of(dir, f.1)}\"$more}")
+    }
+    "[${std.text.join(rows, ",")}]"
+}
+
+pub fn wait_one(dir: str, id: str) -> Option<str> needs { Tool } {
+    let turns: u64 = 0
+    while !exists("$dir/done/$id.json") {
+        let queued = exists("$dir/queue/$id.json")
+        if !queued && !exists("$dir/running/$id.json") && !exists("$dir/done/$id.json") { return .None }
+        if start_failure(dir) is .Some(why) { fail_queued(dir, id, why) }
+        if turns % 50 == 49 && !gives_up(dir, id) {
+            if kick(dir) is .Some(why) { fail_queued(dir, id, why) }
+        }
+        turns += 1
+        std.sys.Clock.sleep(std.time.millis(LOOK_MS))
+    }
+    .Some(read_or_empty("$dir/done/$id.json"))
+}
+
+priv fn wait_verb(dir: str, p: Parsed) -> u8 needs { Tool } {
+    if p.words.is_empty() { say("wait needs an id"); return 2 }
+    let code: u8 = 0
+    for id in p.words {
+        match wait_one(dir, id) {
+            .None => { say("there is no job $id"); return 2 },
+            .Some(text) => {
+                if event_is_done(text) {
+                    for path in event_files(text) { print(path) }
+                } else {
+                    say("$id: ${event_str(text, "message")}")
+                    code = 1
+                }
+            },
+        }
+    }
+    code
+}
+
+pub fn state_of(dir: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    if !exists("$dir/worker.lock") { return "cold" }
+    // `flock -n` succeeds only when no worker and no starter lives.
+    let free = std.sys.argv_command(["flock", "-n", "$dir/worker.lock", "true"])
+    let nobody: bool = try { std.sys.Process.run_status(free)?.status is .Code(0) } catch { std.sys.IoError { .. } => true }
+    if nobody { "cold" } else { read_or_empty("$dir/state") }
+}
+
+priv fn status_verb(dir: str, as_json: bool) -> u8 needs { Tool } {
+    let running = ids_in(dir, "running")
+    let queued = ids_in(dir, "queue")
+    let left = stay_of(dir).until
+    let now = now_ms()
+    let state = state_of(dir)
+    if as_json {
+        let runs: Vec<str> = []
+        for id in running { runs.push("{\"id\":${std.json.encode(id)},\"progress\":${std.json.encode(read_or_empty("$dir/progress"))}}") }
+        let waits: Vec<str> = []
+        for id in queued { waits.push(std.json.encode(id)) }
+        print("{\"state\":${std.json.encode(state)},\"running\":[${std.text.join(runs, ",")}],\"waiting\":[${std.text.join(waits, ",")}]}")
+        return 0
+    }
+    for id in running { print("$id runs: ${read_or_empty("$dir/progress")}") }
+    for id in queued { print("$id waits") }
+    if queued.is_empty() && running.is_empty() { print("no jobs") }
+    print(if state != "cold" && left > now { "$state, for ${(left - now) / 1000} s more" } else { state })
+    0
+}
+
+priv fn warm_verb(dir: str, p: Parsed) -> u8 needs { Tool, Engine } {
+    let .Some(span) = parse_span(one(p, "--for") ?? "15m") else { say("--for is a time such as 90s or 15m, at most 2h"); return 2 }
+    let tune: Tune = match tune_now() { .Ok(t) => t, .Err(why) => { say(why); return 2 } }
+    let name = one(p, "--recipe") ?? "moss"
+    if warm_up_script(dir, places(dir), name) is .Err(why) { say(why); return 2 }
+    make_folders(dir)
+    ask_to_stay(dir, Stay { until: now_ms() + span, priority: "interactive", vram: tune.vram, now: true, recipe: name })
+    if kick(dir) is .Some(why) { say(why); return 1 }
+    status_verb(dir, false)
+}
+
+priv fn stop_queued(dir: str, id: str) needs { Tool } {
+    if claim(dir, id) { fail_running_id(dir, id, .Stopped) }
+}
+
+/// With exact ids, only those pictures go, and the models stay.
+priv fn stop_verb(dir: str, p: Parsed) -> u8 needs { Tool } {
+    let all = has(p, "--all")
+    if all && !p.words.is_empty() { say("stop takes ids or --all, not both"); return 2 }
+    if !all && p.words.is_empty() { say("stop needs an id, or --all"); return 2 }
+    if all {
+        for id in ids_in(dir, "queue") { stop_queued(dir, id) }
+        for id in ids_in(dir, "running") { std.sys.write_text(cancel_file(dir, id), "") ?? () }
+        std.sys.Fs.remove("$dir/stay.json") ?? ()
+        std.sys.write_text("$dir/leave", "") ?? ()
+        return status_verb(dir, false)
+    }
+    for id in p.words {
+        if !exists("$dir/queue/$id.json") && !exists("$dir/running/$id.json") && !exists("$dir/done/$id.json") { say("there is no job $id"); return 2 }
+    }
+    for id in p.words {
+        if exists("$dir/queue/$id.json") {
+            stop_queued(dir, id)
+        } else if exists("$dir/running/$id.json") {
+            std.sys.write_text(cancel_file(dir, id), "") ?? ()
+        }
+    }
+    status_verb(dir, false)
+}
+
+/// The priority of the most urgent picture in the queue.
+priv fn priority_in_queue(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let texts: Vec<str> = []
+    for id in ids_in(dir, "queue") { texts.push(read_or_empty("$dir/queue/$id.json")) }
+    for priority in ["interactive", "normal", "batch"] {
+        for t in texts { if t.contains("\"priority\":\"$priority\"") { return .Some(priority.clone()) } }
+    }
+    .None
+}
+
+/// Runs in `start.sh` while no worker lives. Waits until there is a reason to load the models and prints the
+/// class to ask gpu-cell for, or prints nothing when nobody needs them any more.
+priv fn ready(dir: str) -> u8 needs { Tool, std.sys.Net, std.sys.Poll } {
+    let quiet: u64 = 0
+    while true {
+        std.sys.write_text("$dir/state", "waits for the card") ?? ()
+        if priority_in_queue(dir) is .Some(priority) { print(gpu_class(priority)); return 0 }
+        let stay = stay_of(dir)
+        if stay.until <= now_ms() { return 1 }
+        if stay.now { print(gpu_class(stay.priority)); return 0 }
+        std.sys.write_text("$dir/state", "away, comes back when the card is quiet") ?? ()
+        quiet = if card_is_quiet() { quiet + 1 } else { 0 }
+        if quiet >= QUIET_LOOKS { print("batch"); return 0 }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+    1
+}
+
+/// `loaded` is the VRAM limit the loaded models were placed under, and `loaded_key` names the models.
+priv fn draw(dir: str, p: Places, job: Job, tune: Tune, mut loaded: str, why_cold: str, asked_ms: u64, limit: u32, mut loaded_key: str) needs { Tool, Engine, JoinC, std.sys.Net, std.sys.Poll } {
+    if !job.script.is_empty() {
+        run_job(dir, p, job, tune, mut loaded, mut loaded_key)
+        return
+    }
+    let began = now_ms()
+    let recipe: Recipe = match load_recipe(dir, job.recipe.clone()) {
+        .Ok(r) => r,
+        .Err(why) => { write_last(dir, job, event_failed_why(job.id, .Input, why)); return },
+    }
+    let paths: ModelPaths = match resolve_paths(p, recipe, job) {
+        .Ok(x) => x,
+        .Err(_) => { write_failed(dir, job, .Model); return },
+    }
+    let key = model_key(recipe, paths)
+    let cold = loaded != tune.vram || loaded_key != key
+    let why_now: str = if !cold { "" } else if loaded_key.is_empty() { why_cold.clone() } else if loaded_key != key { "model" } else { "limit" }
+    let start = Start { why: why_now, free_ram_mib: (number_after(read_or_empty("/proc/meminfo").replace(" ", ""), "MemAvailable:") / 1024.0).to_u64(), cpu_pressure: number_after(read_or_empty("/proc/pressure/cpu"), "avg10=") }
+    if asked_ms > 0 && began > asked_ms { start.waiting = (began - asked_ms).to_f64() / 1000.0 }
+    let free = free_vram_mib()
+    if free > 0 { start.free_vram_mib = free }
+    if cold && Engine.vram(tune.vram) != 0 { write_failed(dir, job, kind_of(read_or_empty("$dir/error"))); return }
+    if loaded_key != key && !loaded_key.is_empty() {
+        if Engine.unload() != 0 {
+            write_failed(dir, job, kind_of(read_or_empty("$dir/error")))
+            return
+        }
+        loaded = ""
+        loaded_key = ""
+    }
+    let ready = Ready { files: [], note: "" }
+    let used = Tune { lora_mode: tune.lora_mode.clone(), vram: tune.vram.clone(), decode_tile: tune.decode_tile, upscale_tile: tune.upscale_tile }
+    if used.lora_mode != "forward" && !job.loras.is_empty() {
+        let from = now_ms()
+        ready = ready_loras(dir, p.models, job.loras)
+        start.joining = (now_ms() - from).to_f64() / 1000.0
+        if !ready.note.is_empty() { say("${job.id}: ${ready.note}") }
+    }
+    let owner: str = if job.private { live_file(dir, job.id) } else { "" }
+    if job.private && Engine.lives(owner) == 0 { write_failed(dir, job, .Stopped); return }
+    Engine.watch(cancel_file(dir, job.id), owner)
+    Engine.preview_want(if job.preview { 1 } else { 0 })
+    std.sys.Fs.remove("$dir/preview.png") ?? ()
+    let embed: u32 = if job.embed { 1 } else { 0 }
+    let yields: u32 = if job.priority == "interactive" { 0 } else { 1 }
+    let script = match script_of(job, recipe, paths, used, ready.files) {
+        .Ok(s) => s,
+        .Err(why) => { write_last(dir, job, event_failed_why(job.id, .Input, why)); return },
+    }
+    let named_text = named_of(job.clone(), paths, ready.files.clone())
+    let model_root = path_absolute(p.models)
+    let ended = Engine.run_named(script, model_root.clone(), named_text.clone(), limit, picture_path(p, job), embed, yields)
+    if ended != 0 && ended != GAVE_WAY && used.lora_mode == "merge" && !job.loras.is_empty() && read_or_empty("$dir/error") != STOPPED {
+        // Merging needs room for a second copy of the weights; beside the base the LoRAs need almost none.
+        say("${job.id}: merging the LoRAs failed, so they run beside the base")
+        used.lora_mode = "joined"
+        ready.merge_failed = true
+        let again = match script_of(job, recipe, paths, used, ready.files) {
+            .Ok(s) => s,
+            .Err(why) => { write_last(dir, job, event_failed_why(job.id, .Input, why)); return },
+        }
+        ended = Engine.run_named(again, model_root.clone(), named_text.clone(), limit, picture_path(p, job), embed, yields)
+    }
+    if used.lora_mode == "joined" && !ready.note.is_empty() { used.lora_mode = "partly joined" }
+    if ended == GAVE_WAY {
+        // The job goes back to its place in the queue and is drawn from the start later.
+        std.sys.Fs.rename("$dir/running/${job.id}.json", "$dir/queue/${job.id}.json") ?? ()
+        loaded = tune.vram.clone()
+        loaded_key = key.clone()
+        return
+    }
+    if ended != 0 {
+        write_failed(dir, job, kind_of(read_or_empty("$dir/error")))
+        // A stopped picture leaves the models where they are.
+        if read_or_empty("$dir/error") == STOPPED { loaded = tune.vram.clone(); loaded_key = key.clone() }
+        std.sys.Fs.remove(cancel_file(dir, job.id)) ?? ()
+        return
+    }
+    loaded = tune.vram.clone()
+    loaded_key = key.clone()
+    let warm_ms = parse_span(job.warm) ?? 0
+    ask_to_stay(dir, Stay { until: now_ms() + warm_ms, priority: job.priority.clone(), vram: tune.vram.clone(), now: false, recipe: job.recipe.clone() })
+    let seconds = (now_ms() - began).to_f64() / 1000.0
+    let path = picture_path(p, job)
+    let ran = read_or_empty("$dir/ran")
+    let facts = facts_of(recipe, job, used, read_or_empty("${p.engine}/version").trim(), files_json(dir, job, paths), ran, seconds, cold, ready, time_of(start, ran, job.loras.len(), ready.joined))
+    let last = event_done(job, path, seconds, !cold, facts)
+    write_last(dir, job, last)
+}
+
+/// Moves the oldest job to `running` and draws it. False when the queue is empty.
+priv fn next(dir: str, p: Places, tune: Tune, mut loaded: str, why_cold: str, limit: u32, mut loaded_key: str) -> bool needs { Tool, Engine, JoinC, std.sys.Net, std.sys.Poll } {
+    for id in ids_in(dir, "queue") {
+        if !claim(dir, id) { continue }
+        let n_s: i64 = try { std.sys.Fs.stat("$dir/running/$id.json")?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+        let asked_ms: u64 = if n_s > 0 { (n_s / 1_000_000).to_u64() } else { 0 }
+        match job_of_stored(dir, read_or_empty("$dir/running/$id.json")) {
+            .Ok(raw) => draw(dir, p, resolve_job(raw, 0), tune, mut loaded, why_cold, asked_ms, limit, mut loaded_key),
+            .Err(why) => {
+                let bad = default_job()
+                bad.id = id.clone()
+                bad.private = true
+                write_last(dir, bad, event_failed_why(id, .Input, why))
+            },
+        }
+        // The owner may delete the picture, and its small view must not outlive it.
+        std.sys.Fs.remove("$dir/preview.png") ?? ()
+        return true
+    }
+    false
+}
+
+/// A job still in `running` lost its worker. One with a result only missed the last step of `write_last`.
+priv fn clean_up(dir: str) needs { Tool } {
+    for id in ids_in(dir, "running") {
+        if exists("$dir/done/$id.json") { std.sys.Fs.remove("$dir/running/$id.json") ?? () } else {
+            fail_running_id(dir, id, .Engine)
+        }
+    }
+}
+
+/// Runs under `worker.lock` and with the GPU. Its end gives back the GPU and all the memory.
+priv fn work(dir: str) -> u8 needs { Tool, Engine, JoinC, std.sys.Net, std.sys.Poll } {
+    let limit: u32 = match picture_seconds() { .Ok(n) => n, .Err(why) => { say(why); return 1 } }
+    clean_up(dir)
+    std.sys.Fs.remove("$dir/leave") ?? ()
+    // Why the worker before this one left. One that died could not say.
+    let left = read_or_empty("$dir/left")
+    let why_cold: str = if !left.is_empty() { left.clone() } else if exists("$dir/worker.pid") { "lost" } else { "first" }
+    std.sys.Fs.remove("$dir/left") ?? ()
+    std.sys.write_text("$dir/worker.pid", "${std.sys.Process.pid()}") ?? ()
+    let p = places(dir)
+    if Engine.open("${p.engine}/libstable-diffusion.so", dir) != 0 {
+        let why = read_or_empty("$dir/error")
+        say(why)
+        for id in ids_in(dir, "queue") {
+            if claim(dir, id) { fail_running_id(dir, id, .Engine) }
+        }
+        return 1
+    }
+    let tune: Tune = match tune_now() {
+        .Ok(t) => t,
+        .Err(why) => {
+            say(why)
+            for id in ids_in(dir, "queue") {
+                if claim(dir, id) { fail_running_id(dir, id, .Input) }
+            }
+            return 1
+        },
+    }
+    std.sys.Fs.remove("$dir/failed") ?? ()
+    if gpu_present() { Engine.guard(GPU_CELL_PORT.to_u32()) }
+    Engine.watch_start(dir, "queue,stay.json,leave")
+    let began = now_ms()
+    let last_drew = began
+    let nobody_at = began
+    let loaded: str = ""
+    let loaded_key: str = ""
+    let looks: u64 = 0
+    while !exists("$dir/leave") {
+        let drew = next(dir, p, tune, mut loaded, why_cold, limit, mut loaded_key)
+        if drew { last_drew = now_ms() }
+        let stay = stay_of(dir)
+        if !drew && !stay.recipe.is_empty() && (loaded.is_empty() || stay.now) {
+            let other = !loaded_key.starts_with("${stay.recipe}|")
+            if (loaded.is_empty() || other) && !load_ahead(dir, p, stay, mut loaded, mut loaded_key, limit) { return 1 }
+            if stay.now { ask_to_stay(dir, Stay { now: false, until: stay.until, priority: stay.priority.clone(), vram: stay.vram.clone(), recipe: stay.recipe.clone() }) }
+        }
+        std.sys.write_text("$dir/state", "warm") ?? ()
+        if !drew {
+            if stay.until <= now_ms() { std.sys.write_text("$dir/left", "idle") ?? (); return 0 }
+            let _ = Engine.watch_wait(LOOK_MS.to_u32())
+        }
+        looks += 1
+        if !drew && looks % 10 != 0 { continue }
+        let own = gpu_class(stay.priority)
+        let line = line_for_gpu(own)
+        let now = now_ms()
+        if line is .Nobody { nobody_at = now }
+        if gives_back(line, own, drew, now - last_drew, now - began, now - nobody_at) {
+            // The next starter waits for this worker's lock and brings the models back.
+            std.sys.write_text("$dir/left", "card") ?? ()
+            let _ = kick(dir)
+            return 0
+        }
+    }
+    std.sys.write_text("$dir/left", "stopped") ?? ()
+    0
+}
+
+priv fn load_ahead(dir: str, p: Places, stay: Stay, mut loaded: str, mut loaded_key: str, limit: u32) -> bool needs { Tool, Engine } {
+    std.sys.write_text("$dir/state", "loading") ?? ()
+    let script: str = ""
+    let key: str = ""
+    match warm_up_script(dir, p, stay.recipe) {
+        .Ok(got) => { script = got.0; key = got.1 },
+        .Err(why) => {
+            say("cannot load the models: $why")
+            std.sys.Fs.remove("$dir/stay.json") ?? ()
+            return false
+        },
+    }
+    let switched = loaded_key.is_empty() || loaded_key == key || Engine.unload() == 0
+    if !switched || Engine.vram(stay.vram) != 0 || Engine.run(script, limit, "", 0, 0) != 0 {
+        say("cannot load the models: ${read_or_empty("$dir/error")}")
+        // Nobody asks again by itself, or a broken engine would load for ever.
+        std.sys.Fs.remove("$dir/stay.json") ?? ()
+        return false
+    }
+    loaded = stay.vram.clone()
+    loaded_key = key
+    true
+}
+
+const FEEDBACK: str = r#"if command -v agent-feedback >/dev/null 2>&1; then printf %s "$1" | timeout 10 agent-feedback submit --json - || { mkdir -p "$(dirname "$2")"; printf '%s\n' "$1" >>"$2"; printf 'the report was not sent; kept in %s\n' "$2"; }; else mkdir -p "$(dirname "$2")"; printf '%s\n' "$1" >>"$2"; printf 'agent-feedback is not installed; kept in %s. To report it: https://github.com/ParthMmm/kiln/issues\n' "$2"; fi"#
+
+@derive(std.Json)
+priv struct Report { tool: str, version: str, via: str, kind: str, text: str, input: str, agent: str, issue: str, r#test: bool }
+
+/// Why a report may not go out: it names a picture, a LoRA or a prompt. Reports leave this machine.
+priv fn private_part(dir: str, text: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if text.contains(".safetensors") || text.contains(".png") || text.contains("$dir/") { return .Some("a file") }
+    for e in std.sys.Fs.list("${places(dir).models}/loras") ?? [] {
+        let stem = e.name.replace(".safetensors", "")
+        if !stem.is_empty() && text.contains(stem) { return .Some("a LoRA") }
+    }
+    let plain = std.json.encode(text)
+    for line in read_or_empty("$dir/ledger.jsonl").lines() {
+        let after = (line.split_once("\"prompt\":\"") ?? std.text.Pair { before: "", after: "" }).after
+        let prompt = (after.split_once("\",\"negative\"") ?? std.text.Pair { before: "", after: "" }).before
+        if !prompt.is_empty() && plain.contains(prompt) { return .Some("a prompt") }
+    }
+    .None
+}
+
+/// The numbers of a job, without its files. `facts_of` puts the files before `loraMode`.
+priv fn numbers_of(dir: str, id: str) -> str needs { std.sys.Fs } {
+    let cut = read_or_empty("$dir/done/$id.json").split_once("\"loraMode\"") ?? std.text.Pair { before: "", after: "" }
+    if cut.after.is_empty() { return "" }
+    "{\"loras\":${cut.before.split("\"role\":\"lora\"").len() - 1},\"loraMode\"${cut.after[0..cut.after.len() - 1]}"
+}
+
+priv fn feedback_verb(dir: str, p: Parsed) -> u8 needs { Tool } {
+    let kind = one(p, "--kind") ?? ""
+    let text = one(p, "--text") ?? ""
+    if text.is_empty() || !(kind == "bug" || kind == "friction" || kind == "missing" || kind == "praise") { say(USAGE); return 2 }
+    if private_part(dir, text) is .Some(what) { say("not sent: the text names $what. Say it without; --job ID adds the numbers"); return 2 }
+    let input = match one(p, "--job") { .Some(id) => numbers_of(dir, id), .None => "" }
+    let r = Report { tool: "kiln", version: VERSION, via: "cli", kind, text, input, agent: "", issue: "", r#test: has(p, "--test") }
+    print(output_of(["sh", "-c", FEEDBACK, "kiln-feedback", std.json.encode(r), "$dir/feedback-unsent.jsonl"]).trim())
+    0
+}
+
+priv fn join_verb(dir: str, p: Parsed) -> u8 needs { Tool, JoinC } {
+    let _ = dir
+    if p.words.len() < 2 { say("join needs a file and the LoRAs to join"); return 2 }
+    let loras: Vec<(str, f64)> = []
+    for word in p.words.slice(1, p.words.len()) {
+        let pair = word.split_once("=") ?? std.text.Pair { before: word.clone(), after: "1" }
+        loras.push((pair.before, decimal(pair.after) ?? 1.0))
+    }
+    if join_into(p.words[0], loras) is .Some(why) { wrong(why); return 1 }
+    0
+}
+
+priv fn usage_of(verb: str) -> str {
+    if verb == "draw" { return "kiln draw PROMPT [options]\n    --negative TEXT  --recipe NAME  --base FILE  --text-encoder FILE  --vae FILE\n    --width N  --height N  --steps N  --cfg X  --cache X  --image FILE  --strength X  --mask FILE  --edit FILE\n    --sampler NAME  --scheduler NAME  --seed N\n    --lora FILE=STRENGTH (again for more)  --upscale  --no-upscale  --takes N  --priority interactive|normal|batch\n    --warm 15m  --embed  --private  --why TEXT  --id ID  --detach  --preview  --json  --dir DIR  --label TEXT\nkiln draw --json   (the job as JSON on standard input, events as JSON lines on standard output)" }
+    if verb == "run" { return "kiln run SCRIPT.dgl [options]\n    --set NAME=VALUE (again for more)  --list  --timeout 30m  --priority interactive|normal|batch\n    --warm 15m  --embed  --private  --why TEXT  --id ID  --detach  --preview  --json  --dir DIR  --label TEXT" }
+    if verb == "upscale" { return "kiln upscale PICTURE... [options]\n    --recipe NAME  --priority interactive|normal|batch  --private  --detach  --json  --dir DIR" }
+    if verb == "wait" { return "kiln wait ID..." }
+    if verb == "status" { return "kiln status [--json]" }
+    if verb == "stop" { return "kiln stop ID... | --all" }
+    if verb == "warm" { return "kiln warm [--recipe NAME] [--for 15m]" }
+    if verb == "sheet" { return "kiln sheet PROMPT --try SPEC [options of draw]" }
+    if verb == "setup" { return "kiln setup [RECIPE] [--replace] [--dir DIR]" }
+    if verb == "doctor" { return "kiln doctor [RECIPE] [--json] [--dir DIR]" }
+    if verb == "recipes" { return "kiln recipes [NAME] [--json] [--dir DIR]" }
+    if verb == "feedback" { return "kiln feedback --kind bug|friction|missing|praise --text TEXT [--job ID]" }
+    if verb == "bench" { return "kiln bench --name TEXT --candidate \"SPEC\" [--control \"SPEC\"] [--pairs 2] [--anyway]" }
+    if verb == "help" { return "kiln help [VERB]" }
+    ""
+}
+
+priv fn help_verb(p: Parsed) -> u8 needs { std.sys.Stdio } {
+    if p.words.is_empty() { print(USAGE); return 0 }
+    if p.words.len() > 1 { say("help takes one verb"); return 2 }
+    let verb = p.words[0].clone()
+    for v in help_verbs() {
+        if v == verb {
+            let text = usage_of(verb)
+            print(if text.is_empty() { USAGE } else { text })
+            return 0
+        }
+    }
+    let names = help_verbs()
+    say(match nearest(verb, names) { .Some(near) => "unknown verb $verb; did you mean $near?", .None => "unknown verb $verb" })
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Engine, JoinC } {
+        Engine.private()
+        let args = std.os.args()
+        if args.is_empty() { print(USAGE); return 0 }
+        let verb = args.get_cloned(0) ?? ""
+        let rest = args.slice(1, args.len())
+        if verb == "--version" { print(VERSION); return 0 }
+        if verb == "--help" { print(USAGE); return 0 }
+        if !is_verb(verb) {
+            let names: Vec<str> = ["draw", "run", "upscale", "wait", "status", "stop", "warm", "sheet", "setup", "doctor", "recipes", "feedback", "bench", "help"]
+            say(match nearest(verb, names) { .Some(near) => "unknown command $verb; did you mean $near?", .None => "unknown command $verb" })
+            return 2
+        }
+        for arg in rest { if arg == "--help" { print(usage_of(verb)); return 0 } }
+        let p = match parse(verb, rest) {
+            .Ok(p) => p,
+            .Err(why) => { say(why); return 2 },
+        }
+        let dir = one(p, "--dir") ?? home_dir()
+        if verb == "draw" || verb == "sheet" || verb == "warm" || verb == "work" || verb == "ready" {
+            if memory_limit() is .Err(why) { say(why); return 2 }
+            if picture_seconds() is .Err(why) { say(why); return 2 }
+        }
+        if verb == "setup" { return setup(dir, p) }
+        if verb == "doctor" { return doctor(dir, p) }
+        if verb == "recipes" { return recipes(dir, p) }
+        if verb == "draw" { return draw_verb(dir, p) }
+        if verb == "run" { return run_verb(dir, p) }
+        if verb == "upscale" { return upscale_verb(dir, p) }
+        if verb == "wait" { return wait_verb(dir, p) }
+        if verb == "status" { return status_verb(dir, has(p, "--json")) }
+        if verb == "stop" { return stop_verb(dir, p) }
+        if verb == "warm" { return warm_verb(dir, p) }
+        if verb == "sheet" { return sheet(dir, p) }
+        if verb == "feedback" { return feedback_verb(dir, p) }
+        if verb == "bench" { return bench(dir, p) }
+        if verb == "help" { return help_verb(p) }
+        if verb == "ready" { return ready(dir) }
+        if verb == "work" { return work(dir) }
+        if verb == "join" { return join_verb(dir, p) }
+        2
+    }
+}

@@ -1,0 +1,161 @@
+/// Asking gpu-cell about the card, when its `gpu` command is on PATH. Nothing here touches port 9500 otherwise.
+namespace kiln
+
+const ONE_SECOND_NS: u64 = 1_000_000_000
+pub const GPU_CELL_PORT: u16 = 9500
+pub const LOOPBACK: u32 = 2_130_706_433
+
+/// How long a worker that serves the screen keeps the card after its last picture while other work waits.
+const SCREEN_GRACE_MS: u64 = 30_000
+/// Work that waited this long behind such a worker gets one turn, between two pictures.
+const SCREEN_SLICE_MS: u64 = 1_200_000
+/// While others wait, a worker goes on with its own queue this long, because every new start loads the models again.
+const SLICE_MS: u64 = 90_000
+
+pub struct Reply { status: u16, body: str }
+
+/// Whether gpu-cell's command is on PATH. Without it kiln takes the card itself and never asks port 9500.
+pub fn gpu_present() -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which("gpu", .AllowScripts) is .Some(_)
+}
+
+/// Turns a job priority into the class gpu-cell knows.
+pub fn gpu_class(priority: str) -> str {
+    if priority == "interactive" { "screen" } else if priority == "normal" { "agent" } else { "batch" }
+}
+
+@derive(Copy)
+pub enum Line { Nobody, Someone, Screen }
+
+/// Who waits for the GPU. `screen` is somebody at the screen, waiting for it now. For a worker that serves
+/// the screen, agent and batch work never counts: some short job has always waited, and every start loads
+/// the models again. Other work counts as `Someone`; `gives_back` says how long it waits.
+pub fn line_for_gpu(own: str) -> Line needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !gpu_present() { return .Nobody }
+    let .Some(r) = call(GPU_CELL_PORT, "GET", "/v1/status", "") else { return .Nobody }
+    line_in(r.body, own)
+}
+
+pub fn line_in(body: str, own: str) -> Line {
+    let read: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(status) = read else { return .Nobody }
+    let found: Line = .Nobody
+    if status.get_view("waiting") is .Some(waiting) {
+        let i: u64 = 0
+        while waiting.at_view(i) is .Some(one) {
+            i += 1
+            let class: str = match one.get_view("class") { .Some(c) => c.as_str() ?? "", .None => "" }
+            if class == "screen" { return .Screen }
+            if own == "screen" && (class == "agent" || class == "batch") { continue }
+            found = .Someone
+        }
+    }
+    found
+}
+
+/// Whether the worker leaves for who waits: `idle` ms after its last picture, `age` ms after its start,
+/// `waited` ms after somebody began to wait for it.
+pub fn gives_back(line: Line, own: str, drew: bool, idle: u64, age: u64, waited: u64) -> bool {
+    match line {
+        .Nobody => false,
+        .Screen => true,
+        .Someone => if own == "screen" { idle > SCREEN_GRACE_MS || waited > SCREEN_SLICE_MS } else { !drew || age > SLICE_MS },
+    }
+}
+
+pub fn card_is_quiet() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !gpu_present() { return true }
+    match call(GPU_CELL_PORT, "GET", "/v1/status", "") {
+        .Some(r) => r.body.contains("\"gpu\":\"ready\"") && r.body.contains("\"waiting\":[]"),
+        .None => false,
+    }
+}
+
+/// Free memory on the card in MiB from gpu-cell, or 0 when it is not asked or does not answer.
+pub fn free_vram_mib() -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !gpu_present() { return 0 }
+    let .Some(r) = call(GPU_CELL_PORT, "GET", "/v1/status", "") else { return 0 }
+    let free = number_after(r.body, "\"vramTotalBytes\":") - number_after(r.body, "\"vramUsedBytes\":")
+    if free > 0.0 { (free / 1_048_576.0).to_u64() } else { 0 }
+}
+
+fn deadline() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ONE_SECOND_NS }
+
+fn wait_io(mut poll: std.sys.Poller, token: std.sys.Token, writable: bool, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { return false }
+        let left = until - now
+        let events: Vec<std.sys.PollEvent> = []
+        let got: u64 = try { std.sys.Poll.wait(mut poll, mut events, .Some(left))? } catch { std.sys.IoError { .. } => return false }
+        if got == 0 { continue }
+        for e in events {
+            if e.token.raw != token.raw { continue }
+            if writable { if e.writable || e.error || e.hangup { return true } } else if e.readable || e.error || e.hangup { return true }
+        }
+    }
+}
+
+fn send_all(fd: std.os.Fd, mut poll: std.sys.Poller, token: std.sys.Token, text: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(text)
+    let sent: u64 = 0
+    while sent < tx.len() {
+        if !wait_io(mut poll, token, true, deadline()) { return false }
+        let moved: Option<u64> = try { .Some(std.sys.Net.send_from(fd, tx, sent)?) } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => .None,
+                .Other(code) => if code == std.os.EINTR { .None } else { return false },
+                _ => return false,
+            },
+        }
+        if moved is .Some(n) {
+            if n == 0 { return false }
+            sent += n
+        }
+    }
+    true
+}
+
+fn read_answer(fd: std.os.Fd, mut poll: std.sys.Poller, token: std.sys.Token) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let into = std.bytes.Bytes.new()
+    while true {
+        if !wait_io(mut poll, token, false, deadline()) {
+            if into.len() > 0 { break }
+            return .None
+        }
+        let moved: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut into, 65_536)?) } catch {
+            std.sys.IoError { kind, .. } => match kind {
+                .WouldBlock => .None,
+                .Other(code) => if code == std.os.EINTR { .None } else { return .None },
+                _ => return .None,
+            },
+        }
+        if moved is .Some(n) {
+            if n == 0 { break }
+        }
+    }
+    .Some(into.to_str() ?? "")
+}
+
+/// One request to the daemon on this machine, at most one second for connect, send and receive; `.None`
+/// when nothing answers.
+pub fn call(port: u16, method: str, path: str, body: str) -> Option<Reply> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let text = "$method $path HTTP/1.1\r\nhost: 127.0.0.1\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n$body"
+    let got: Option<str> = try {
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(LOOPBACK), port)
+        let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let token = std.sys.Token { raw: 1 }
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Readable).with(.Writable))?
+        if send_all(fd, mut poll, token, text) { read_answer(fd, mut poll, token) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+    let .Some(text) = got else { return .None }
+    let parts = text.split_once("\r\n\r\n") ?? std.text.Pair { before: "", after: "" }
+    let words = parts.before.split(" ")
+    if words.len() < 2 { return .None }
+    .Some(Reply { status: (std.num.parse_u64(words[1]) ?? 0).to_u16(), body: parts.after })
+}

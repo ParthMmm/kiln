@@ -1,0 +1,207 @@
+/// `kiln upscale`: existing pictures, enlarged by the recipe's upscaler through the script queue.
+namespace kiln
+
+/// Reads bytes at `at` from a file: the safetensors header, never the weights.
+priv fn upscale_read_at(path: str, at: u64, size: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_exact_at(fd, at, size)?
+}
+
+/// Whether the safetensors header names SPAN's training tensors, which load and paint garbage.
+pub fn span_training_form(path: str) -> bool needs { std.sys.Fs } {
+    let read: Option<std.json.Value> = try {
+        let size = std.bytes.load_u64_le(upscale_read_at(path, 0, 8)?, 0)
+        if size == 0 || size > 100_000_000 { .None } else { .Some(std.json.Value.parse_bytes(upscale_read_at(path, 8, size)?)?) }
+    } catch { std.sys.IoError { .. } | std.json.Bad { .. } => .None }
+    let .Some(header) = read else { return false }
+    let .Object { keys, values } = header else { return false }
+    for i in 0..keys.len() {
+        let key: str = keys.get(i).clone()
+        if key == "__metadata__" { continue }
+        if key.contains(".sk.") { return true }
+    }
+    false
+}
+
+/// A regular file that can be opened for reading, or the reason it cannot.
+priv fn readable_file(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    let real: str = try { std.path.resolve(path)? } catch { std.sys.IoError { .. } => return .Err("cannot read it") }
+    let is_file: bool = try {
+        let st = std.sys.Fs.stat(real)?
+        st.kind is .File
+    } catch { std.sys.IoError { .. } => false }
+    if !is_file { return .Err("not a file") }
+    let opened: bool = try {
+        let fd = std.sys.Fs.open(real, .Read)?
+        std.sys.Fs.close_quiet(move fd)
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !opened { return .Err("cannot read it") }
+    .Ok(())
+}
+
+/// Resolves a picture against the caller's folder and checks that it is a readable file.
+priv fn picture_of(arg: str) -> Result<str, str> needs { std.sys.Fs } {
+    if arg.is_empty() { return .Err("the picture path is empty") }
+    let abs: str = try { std.path.resolve(arg)? } catch { std.sys.IoError { .. } => return .Err("cannot read the picture $arg") }
+    match readable_file(abs) {
+        .Ok(_) => .Ok(abs),
+        .Err(_) => .Err("cannot read the picture $arg"),
+    }
+}
+
+/// The upscaler script that comes with kiln.
+priv fn upscale_script(dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let home = kiln_home()
+    let shipped = shipped_home()
+    let paths: Vec<str> = ["$dir/recipes/upscale.dgl", "$home/recipes/upscale.dgl"]
+    if !shipped.is_empty() && shipped != home { paths.push("$shipped/recipes/upscale.dgl") }
+    for path in paths {
+        if exists(path) { return .Some(path_absolute(path)) }
+    }
+    .None
+}
+
+/// Finds the upscaler the way a drawing does: model folders first, then the engine folder.
+pub fn upscale_file(p: Places, r: Recipe) -> Result<str, str> needs { std.sys.Fs, std.sys.Env } {
+    let found: Option<str> = match find_model(p.dir, r.files.upscaler) {
+        .Some(x) => .Some(x),
+        .None => {
+            let old = "${p.engine}/${r.files.upscaler.file}"
+            if std.sys.Fs.exists(old) ?? false { .Some(old) } else { .None }
+        },
+    }
+    let .Some(path) = found else {
+        return .Err("there is no upscaler file ${r.files.upscaler.file} for recipe ${r.name}; run kiln setup ${r.name}")
+    }
+    let absolute = path_absolute(path)
+    match readable_file(absolute) {
+        .Ok(_) => {},
+        .Err(_) => return .Err("cannot read the upscaler file ${r.files.upscaler.file} for recipe ${r.name}"),
+    }
+    if span_training_form(absolute) {
+        return .Err("the upscaler ${r.files.upscaler.file} is in SPAN's training form; use an inference-form file with merged eval_conv")
+    }
+    .Ok(absolute)
+}
+
+/// One job for each picture; the script and its sets run through the same worker as `kiln run`.
+pub fn upscale_verb(dir: str, p: Parsed) -> u8 needs { Tool, Engine } {
+    Engine.catch_end()
+    let as_json = has(p, "--json")
+    if p.words.is_empty() { say("upscale needs at least one picture"); return 2 }
+    let priority = one(p, "--priority") ?? "normal"
+    if !(priority == "interactive" || priority == "normal" || priority == "batch") {
+        say("priority is interactive, normal or batch")
+        return 2
+    }
+    let private = has(p, "--private")
+    if private && has(p, "--detach") { say("a private picture ends with its caller, so it cannot be detached"); return 2 }
+    let tune: Tune = match tune_now() { .Ok(t) => t, .Err(why) => { say(why); return 2 } }
+    let recipe_name = one(p, "--recipe") ?? "moss"
+    let place = places(dir)
+    let recipe: Recipe = match load_recipe(dir, recipe_name) {
+        .Ok(r) => r,
+        .Err(why) => { say(why); return 2 },
+    }
+    let upscaler = match upscale_file(place, recipe) {
+        .Ok(x) => x,
+        .Err(why) => { say(why); return 2 },
+    }
+    let pictures: Vec<str> = []
+    for word in p.words {
+        match picture_of(word) {
+            .Ok(path) => pictures.push(path),
+            .Err(why) => { say(why); return 2 },
+        }
+    }
+    let script = match upscale_script(dir) {
+        .Some(x) => x,
+        .None => { say("there is no upscale script; run kiln from its folder"); return 2 },
+    }
+    let now = now_ms()
+    let stem = "$now-${std.sys.Process.pid()}"
+    let jobs: Vec<Job> = []
+    for i in 0..pictures.len() {
+        let job = default_job()
+        job.id = if pictures.len() == 1 { stem.clone() } else { "$stem-${i / 10}${i % 10}" }
+        job.recipe = recipe_name.clone()
+        job.script = script.clone()
+        job.sets.push("input_path=${pictures[i]}")
+        job.sets.push("upscaler_path=$upscaler")
+        job.priority = priority.clone()
+        job.private = private
+        let resolved = resolve_job(job, 0)
+        if wrong_run(resolved) is .Some(why) { say(why); return 2 }
+        jobs.push(resolved)
+    }
+    make_folders(dir)
+    for job in jobs {
+        if exists("$dir/queue/${job.id}.json") || exists("$dir/running/${job.id}.json") {
+            say("a job with the id ${job.id} is already in work")
+            return 2
+        }
+        if event_is_done(read_or_empty("$dir/done/${job.id}.json")) { say("the id ${job.id} already has a picture"); return 2 }
+        std.sys.Fs.remove("$dir/done/${job.id}.json") ?? ()
+    }
+    for job in jobs {
+        if Engine.live(live_file(dir, job.id)) != 0 {
+            say("a job with the id ${job.id} is already in work")
+            return 2
+        }
+    }
+    std.sys.write_text("$dir/label", "kiln") ?? ()
+    let ahead0 = ids_in(dir, "running").len() + ids_in(dir, "queue").len()
+    let aheads: Vec<u64> = []
+    for i in 0..jobs.len() { aheads.push(ahead0 + i) }
+    match submit(dir, jobs, tune) {
+        .Refused(why) => { say(why); return 2 },
+        .NoWorker(why) => {
+            fail_jobs(dir, jobs, .Engine, why)
+            if as_json {
+                for job in jobs { event(read_or_empty("$dir/done/${job.id}.json")) }
+            } else if has(p, "--detach") {
+                say(why)
+            } else {
+                for job in jobs { say("${job.id}: $why") }
+            }
+            for job in jobs {
+                if job.private { clear_private(dir, job.id) } else { tidy(dir, job.id) }
+            }
+            return 1
+        },
+        .Queued => {},
+    }
+    if has(p, "--detach") {
+        for job in jobs {
+            std.sys.Fs.remove(live_file(dir, job.id)) ?? ()
+            print(job.id)
+        }
+        return 0
+    }
+    let code = follow(dir, jobs, aheads, as_json)
+    for job in jobs {
+        if job.private { clear_private(dir, job.id) } else { tidy(dir, job.id) }
+    }
+    code
+}
+
+test "a SPAN training file names its sk tensors and the inference form does not" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/up")?
+        let good = "{\"block_1.c1_r.eval_conv.weight\":{\"dtype\":\"F32\"}}"
+        let bad = "{\"block_1.c1_r.eval_conv.weight\":{\"dtype\":\"F32\"},\"block_1.c1_r.sk.bias\":{\"dtype\":\"F32\"}}"
+        let header = std.bytes.Bytes.new()
+        header.push_u64_le(good.len())
+        header.push_str(good)
+        std.sys.write_text("/up/good.safetensors", header.to_str() ?? "")?
+        let bad_header = std.bytes.Bytes.new()
+        bad_header.push_u64_le(bad.len())
+        bad_header.push_str(bad)
+        std.sys.write_text("/up/bad.safetensors", bad_header.to_str() ?? "")?
+        assert !span_training_form("/up/good.safetensors")
+        assert span_training_form("/up/bad.safetensors")
+        assert !span_training_form("/up/not-there.safetensors")
+    }
+}

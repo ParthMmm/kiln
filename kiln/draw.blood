@@ -1,0 +1,273 @@
+/// `kiln draw`: one or more pictures, from flags or a job on standard input.
+namespace kiln
+
+const LOOK: i64 = 50
+/// A picture that was asked to end does so after its step; then this program stops waiting for it.
+const END_MS: u64 = 20_000
+
+pub fn event(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+priv fn read_all() -> Result<str, str> needs { std.sys.Stdio } {
+    let bytes = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut bytes)? > 0 {}
+        .Ok(bytes.to_str()?)
+    } catch { std.sys.IoError { .. } => .Err("standard input cannot be read"), std.Malformed { .. } => .Err("standard input is not text") }
+}
+
+/// Only the picture stays.
+pub fn clear_private(dir: str, id: str) needs { std.sys.Fs } {
+    for f in ["$dir/done/$id.json", live_file(dir, id), cancel_file(dir, id)] { std.sys.Fs.remove(f) ?? () }
+}
+
+pub fn tidy(dir: str, id: str) needs { std.sys.Fs } {
+    for f in [live_file(dir, id), cancel_file(dir, id)] { std.sys.Fs.remove(f) ?? () }
+}
+
+priv fn shown(dir: str) -> str needs { std.sys.Fs } {
+    let raw: Vec<u8> = try { std.sys.Fs.read("$dir/preview.png")? } catch { std.sys.IoError { .. } => return "" }
+    if raw.is_empty() { return "" }
+    let size = std.enc.base64_encoded_len(raw.len(), .Standard)
+    let out = std.bytes.Bytes.with_capacity(size)
+    for _ in 0..size { out.push_byte(0) }
+    let _ = std.enc.base64_encode_into(raw, .Standard, mut out.slice_mut(0, size))
+    out.to_str() ?? ""
+}
+
+struct Watch {
+    job: Job,
+    ahead: u64,
+    done: bool,
+    started: bool,
+    step: u64,
+    pass: u64,
+}
+
+/// Draws all `jobs` and calls each picture's events in turn. False when the request could not be queued.
+pub fn draw_verb(dir: str, p: Parsed) -> u8 needs { Tool, Engine } {
+    Engine.catch_end()
+    let as_json = has(p, "--json")
+    let wants_prompt = !p.words.is_empty()
+    let stdin_job = as_json && !wants_prompt
+    if stdin_job {
+        if has_job_flag(p) is .Some(name) { say("option $name cannot be used with --json on standard input"); return 2 }
+    }
+    let tune: Tune = match tune_now() {
+        .Ok(t) => t,
+        .Err(why) => { say(why); return 2 },
+    }
+    let now = now_ms()
+    let stem = "$now-${std.sys.Process.pid()}"
+    let fallback_seed = now % 1_000_000_007
+    let base: Job = if stdin_job {
+        match read_all() {
+            .Err(why) => { say(why); return 2 },
+            .Ok(text) => match job_of(dir, text) {
+                .Err(why) => { say(why); return 2 },
+                .Ok(j) => {
+                    if !j.script.is_empty() { say("draw takes no script; use kiln run"); return 2 }
+                    resolve_job(j, fallback_seed)
+                },
+            },
+        }
+    } else if wants_prompt {
+        match job_from_flags(dir, p, std.text.join(p.words, " "), fallback_seed) {
+            .Err(why) => { say(why); return 2 },
+            .Ok(j) => j,
+        }
+    } else {
+        say("draw needs a prompt, or --json for a job on standard input");
+        return 2
+    }
+    if base.private && has(p, "--detach") { say("a private picture ends with its caller, so it cannot be detached"); return 2 }
+    let explicit = !base.id.is_empty()
+    let jobs: Vec<Job> = []
+    for n in 0..base.takes {
+        let job = base.clone()
+        if explicit { job.id = base.id.clone() } else if base.takes == 1 { job.id = stem.clone() } else { job.id = "$stem-${n / 10}${n % 10}" }
+        job.seed = base.seed + n
+        // The worker checks each job again, and there it is one picture.
+        job.takes = 1
+        jobs.push(move job)
+    }
+    make_folders(dir)
+    for job in jobs {
+        if exists("$dir/queue/${job.id}.json") || exists("$dir/running/${job.id}.json") {
+            say("a picture with the id ${job.id} is already in work")
+            return 2
+        }
+        if event_is_done(read_or_empty("$dir/done/${job.id}.json")) { say("the id ${job.id} already has a picture"); return 2 }
+        // A failed try under this id is over; its result must not answer for the new one.
+        std.sys.Fs.remove("$dir/done/${job.id}.json") ?? ()
+        if Engine.live(live_file(dir, job.id)) != 0 {
+            say("a picture with the id ${job.id} is already in work")
+            return 2
+        }
+    }
+    let place = places(dir)
+    let recipe: Recipe = match load_recipe(dir, jobs[0].recipe.clone()) {
+        .Ok(r) => r,
+        .Err(why) => { say(why); return 2 },
+    }
+    match resolve_paths(place, recipe, jobs[0].clone()) {
+        .Ok(_) => {},
+        .Err(why) => { say(why); return 2 },
+    }
+    std.sys.write_text("$dir/label", one(p, "--label") ?? "kiln") ?? ()
+    let ahead0 = ids_in(dir, "running").len() + ids_in(dir, "queue").len()
+    let aheads: Vec<u64> = []
+    for i in 0..jobs.len() {
+        aheads.push(ahead0 + i)
+    }
+    match submit(dir, jobs, tune) {
+        .Refused(why) => { say(why); return 2 },
+        .NoWorker(why) => {
+            fail_jobs(dir, jobs, .Engine, why)
+            if as_json {
+                for job in jobs { event(read_or_empty("$dir/done/${job.id}.json")) }
+            } else if has(p, "--detach") {
+                say(why)
+            } else {
+                for job in jobs { say("${job.id}: $why") }
+            }
+            for job in jobs {
+                if job.private { clear_private(dir, job.id) } else { tidy(dir, job.id) }
+            }
+            return 1
+        },
+        .Queued => {},
+    }
+    if has(p, "--detach") {
+        for job in jobs {
+            std.sys.Fs.remove(live_file(dir, job.id)) ?? ()
+            print(job.id)
+        }
+        return 0
+    }
+    let code = follow(dir, jobs, aheads, as_json)
+    for job in jobs {
+        if job.private { clear_private(dir, job.id) } else { tidy(dir, job.id) }
+    }
+    code
+}
+
+pub fn follow(dir: str, jobs: Vec<Job>, aheads: Vec<u64>, as_json: bool) -> u8 needs { Tool, Engine } {
+    let watches: Vec<Watch> = []
+    for i in 0..jobs.len() {
+        watches.push(Watch { job: jobs[i].clone(), ahead: aheads[i], done: false, started: false, step: 0, pass: 0 })
+    }
+    if as_json {
+        for w in watches { event(event_queued(w.job.id, w.ahead)) }
+    }
+    let code: u8 = 0
+    let ending: u64 = 0
+    let looks: u64 = 0
+    Engine.watch_start(dir, "done,running,queue,live,progress,preview.png")
+    while true {
+        if start_failure(dir) is .Some(why) {
+            for i in 0..watches.len() {
+                if watches[i].done { continue }
+                let id = watches[i].job.id.clone()
+                if claim(dir, id) {
+                    write_last(dir, watches[i].job, event_failed_why(id, .Engine, why))
+                }
+            }
+        }
+        if ending == 0 && Engine.asked_to_end() != 0 {
+            ending = now_ms()
+            for i in 0..watches.len() {
+                if watches[i].done { continue }
+                let id = watches[i].job.id.clone()
+                if claim(dir, id) {
+                    write_failed(dir, watches[i].job.clone(), .Stopped)
+                } else if exists("$dir/running/$id.json") {
+                    std.sys.write_text(cancel_file(dir, id), "") ?? ()
+                }
+            }
+        }
+        let left: u64 = 0
+        for i in 0..watches.len() {
+            if watches[i].done { continue }
+            let id = watches[i].job.id.clone()
+            if exists("$dir/done/$id.json") {
+                let text = read_or_empty("$dir/done/$id.json")
+                watches[i].done = true
+                if as_json {
+                    event(text)
+                } else if event_is_done(text) {
+                    for path in event_files(text) { print(path) }
+                } else {
+                    say("$id: ${event_str(text, "message")}")
+                }
+                if !event_is_done(text) { code = 1 }
+                continue
+            }
+            if ending > 0 && now_ms() > ending + END_MS {
+                write_failed(dir, watches[i].job.clone(), .Stopped)
+                continue
+            }
+            if exists("$dir/running/$id.json") {
+                if !watches[i].started {
+                    watches[i].started = true
+                    if as_json { event(event_started(id)) }
+                }
+                let now = read_or_empty("$dir/progress")
+                if now.starts_with("sampling ") {
+                    let rest = now.replace("sampling ", "")
+                    let words = rest.split(" ")
+                    let frac = if words.len() > 0 { words[0].clone() } else { "0/0" }
+                    let cut = frac.split_once("/") ?? std.text.Pair { before: "0", after: "0" }
+                    let n = try { std.num.parse_u64(cut.before)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+                    let total = try { std.num.parse_u64(cut.after)? } catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+                    let pass: u64 = if words.len() > 1 { try { std.num.parse_u64(words[1])? } catch { std.Malformed { .. } | std.Overflow { .. } => 1 } } else { 1 }
+                    if watches[i].job.script.is_empty() {
+                        if n > 0 && n != watches[i].step {
+                            watches[i].step = n
+                            if as_json {
+                                let b64 = if watches[i].job.preview { shown(dir) } else { "" }
+                                event(event_step(id, n, watches[i].job.steps, b64))
+                            }
+                        }
+                    } else if n > 0 && total > 0 && (n != watches[i].step || pass != watches[i].pass) {
+                        watches[i].step = n
+                        watches[i].pass = pass
+                        if as_json {
+                            let b64 = if watches[i].job.preview { shown(dir) } else { "" }
+                            event(event_step(id, n, total, b64))
+                        }
+                    }
+                }
+            } else if exists("$dir/queue/$id.json") {
+                if looks % 100 == 99 && !gives_up(dir, id) { let _ = kick(dir) }
+            }
+            left += 1
+        }
+        if left == 0 { break }
+        looks += 1
+        let _ = Engine.watch_wait(LOOK.to_u32())
+    }
+    code
+}
+
+test "a job by the contract, and what is refused" {
+    let good = job_text("{\"id\":\"p_00012_\",\"prompt\":\"a fox\",\"loras\":[{\"file\":\"a.safetensors\",\"strength\":0.4}],\"cfg\":2,\"cache\":0,\"preview\":true}")
+    assert match good {
+        .Ok(j) => j.0.loras.len() == 1 && j.0.loras[0].file == "a.safetensors" && j.0.cache == 0.0 && !j.0.private && j.0.preview && j.0.base == BASE && j.0.text_encoder == TEXT_ENCODER && j.0.vae == VAE,
+        .Err(_) => false,
+    }
+    for bad in ["[]", "{\"id\":\"a\",\"prompt\":\"x\",\"shift\":3}", "{\"id\":\"a\",\"prompt\":4}", "{\"prompt\":\"x\",\"loras\":[[\"a.safetensors\",0.4]]}", "{\"prompt\":\"x\",\"loras\":[{\"file\":\"a.safetensors\",\"strength\":0.4,\"other\":1}]}"] {
+        assert job_text(bad) is .Err(_)
+    }
+}
+
+test "errors become kinds, and the queue knows who may wait" {
+    assert kind_of(STOPPED) is .Stopped && kind_of("failed to allocate CUDA0 buffer") is .Memory && kind_of("cannot build LoRA variant of denoiser") is .Model && kind_of("odd") is .Engine
+    let agent = "{\"waiting\":[{\"class\":\"agent\",\"since\":1000}]}"
+    assert line_in(agent, "screen") is .Nobody && line_in(agent, "agent") is .Someone
+    assert line_in("{\"waiting\":[{\"class\":\"other\",\"since\":1000}]}", "screen") is .Someone && line_in("{\"waiting\":[]}", "agent") is .Nobody
+    // A worker that serves somebody at the screen: after 30 s without a picture, or once somebody waited 20 minutes.
+    assert !gives_back(.Someone, "screen", true, 0, 7_000_000, 1_199_000) && gives_back(.Someone, "screen", true, 0, 7_000_000, 1_201_000)
+    assert !gives_back(.Someone, "screen", false, 29_000, 100_000, 100_000) && gives_back(.Someone, "screen", false, 31_000, 31_000, 31_000)
+    assert gives_back(.Screen, "screen", true, 0, 0, 0) && !gives_back(.Nobody, "screen", false, 7_000_000, 7_000_000, 0)
+    assert gives_back(.Someone, "agent", false, 0, 0, 0) && !gives_back(.Someone, "agent", true, 0, 1000, 1000) && gives_back(.Someone, "agent", true, 0, 91_000, 0)
+}

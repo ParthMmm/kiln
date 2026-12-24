@@ -1,0 +1,994 @@
+/// `kiln run`: engine scripts, their var block and the files they save.
+namespace kiln
+
+/// One assignment in the script's `var` block, with the `@input` comment above it if any.
+pub struct RunInput {
+    name: str,
+    kind: str,
+    label: str,
+    value: str,
+    lit_type: str,
+    lit_start: u64,
+    lit_end: u64,
+    annotation: str,
+    line: u64,
+    output: bool,
+}
+
+struct Lit { start: u64, end: u64, inner_start: u64, inner_end: u64, kind: str }
+
+priv fn is_name_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_name_char(c: u8) -> bool { is_name_start(c) || (c >= '0' && c <= '9') }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Skips spaces and DGL comments from `start`, and returns the first byte that is neither.
+priv fn skip_space(src: str, start: u64) -> u64 {
+    let at = start
+    while at < src.len() {
+        let c = src.byte(at)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { at += 1; continue }
+        if c == '#' {
+            while at < src.len() && src.byte(at) != '\n' { at += 1 }
+            continue
+        }
+        if c == '/' && at + 1 < src.len() && src.byte(at + 1) == '/' {
+            while at < src.len() && src.byte(at) != '\n' { at += 1 }
+            continue
+        }
+        break
+    }
+    at
+}
+
+priv fn read_name(src: str, start: u64) -> (str, u64) {
+    if start >= src.len() || !is_name_start(src.byte(start)) { return ("", start) }
+    let end = start + 1
+    while end < src.len() && is_name_char(src.byte(end)) { end += 1 }
+    (src[start..end].clone(), end)
+}
+
+priv fn skip_string(src: str, start: u64) -> Result<u64, str> {
+    if start >= src.len() || src.byte(start) != '"' { return .Err("expected a DGL string") }
+    let at = start + 1
+    while at < src.len() {
+        let c = src.byte(at)
+        at += 1
+        if c == '"' { return .Ok(at) }
+        if c == '\\' {
+            if at >= src.len() { return .Err("unterminated DGL string") }
+            at += 1
+        }
+    }
+    .Err("unterminated DGL string")
+}
+
+/// Skips a list, dict or parenthesised group, including strings and nested delimiters.
+priv fn skip_container(src: str, start: u64) -> Result<u64, str> {
+    let closing: Vec<u8> = []
+    let at = start
+    while at < src.len() {
+        let p = skip_space(src, at)
+        if p >= src.len() { return .Err("unterminated DGL literal") }
+        let c = src.byte(p)
+        if c == '[' { closing.push(']'); at = p + 1; continue }
+        if c == '{' { closing.push('}'); at = p + 1; continue }
+        if c == '(' { closing.push(')'); at = p + 1; continue }
+        if c == ']' || c == '}' || c == ')' {
+            if closing.is_empty() || closing[closing.len() - 1] != c { return .Err("mismatched DGL literal delimiters") }
+            let _ = closing.pop() ?? 0
+            at = p + 1
+            if closing.is_empty() { return .Ok(at) }
+            continue
+        }
+        if c == '"' {
+            match skip_string(src, p) { .Ok(e) => at = e, .Err(why) => return .Err(why) }
+            continue
+        }
+        at = p + 1
+    }
+    .Err("unterminated DGL literal")
+}
+
+priv fn scan_number(src: str, start: u64) -> Result<(u64, str), str> {
+    let at = start
+    if at < src.len() && (src.byte(at) == '+' || src.byte(at) == '-') { at = skip_space(src, at + 1) }
+    if at >= src.len() || !is_digit(src.byte(at)) { return .Err("expected a digit in DGL number") }
+    while at < src.len() && is_digit(src.byte(at)) { at += 1 }
+    let floating: bool = false
+    if at < src.len() && src.byte(at) == '.' {
+        floating = true
+        at = skip_space(src, at + 1)
+        if at >= src.len() || !is_digit(src.byte(at)) { return .Err("expected a digit in DGL number") }
+        while at < src.len() && is_digit(src.byte(at)) { at += 1 }
+    }
+    if at < src.len() && (src.byte(at) == 'e' || src.byte(at) == 'E') {
+        floating = true
+        at = skip_space(src, at + 1)
+        if at < src.len() && (src.byte(at) == '+' || src.byte(at) == '-') { at = skip_space(src, at + 1) }
+        if at >= src.len() || !is_digit(src.byte(at)) { return .Err("expected a digit in DGL number") }
+        while at < src.len() && is_digit(src.byte(at)) { at += 1 }
+    }
+    .Ok((at, if floating { "float" } else { "integer" }))
+}
+
+/// Reads one DGL literal, with optional wrapping parentheses that a replacement drops.
+priv fn scan_literal(src: str, start: u64) -> Result<Lit, str> {
+    let at = skip_space(src, start)
+    let outer = at
+    let groups: u64 = 0
+    while at < src.len() && src.byte(at) == '(' {
+        groups += 1
+        at = skip_space(src, at + 1)
+    }
+    let inner = at
+    if at >= src.len() { return .Err("expected a DGL literal") }
+    let c = src.byte(at)
+    let kind: str = ""
+    if c == '"' {
+        kind = "string"
+        match skip_string(src, at) { .Ok(e) => at = e, .Err(why) => return .Err(why) }
+    } else if c == '[' || c == '{' {
+        kind = if c == '[' { "list" } else { "dict" }
+        match skip_container(src, at) { .Ok(e) => at = e, .Err(why) => return .Err(why) }
+    } else if is_digit(c) || c == '+' || c == '-' {
+        match scan_number(src, at) {
+            .Ok(got) => { at = got.0; kind = got.1 },
+            .Err(why) => return .Err(why),
+        }
+    } else {
+        let (word, e) = read_name(src, at)
+        if word == "true" || word == "false" { kind = "boolean"; at = e } else { return .Err("expected a DGL literal") }
+    }
+    let inner_end = at
+    let g: u64 = 0
+    while g < groups {
+        let p = skip_space(src, at)
+        if p >= src.len() || src.byte(p) != ')' { return .Err("expected ')' after DGL literal") }
+        at = p + 1
+        g += 1
+    }
+    .Ok(Lit { start: outer, end: at, inner_start: inner, inner_end, kind })
+}
+
+priv fn line_of(src: str, pos: u64) -> u64 {
+    let n: u64 = 1
+    for i in 0..pos { if src.byte(i) == '\n' { n += 1 } }
+    n
+}
+
+/// The JSON text after `@input` on a comment line, if this is one.
+priv fn directive_rest(line: str) -> Option<str> {
+    let t = line.trim()
+    if t.starts_with("#") { return .Some(t[1..].trim().clone()) }
+    if t.starts_with("//") { return .Some(t[2..].trim().clone()) }
+    .None
+}
+
+priv fn input_directive(line: str) -> Option<str> {
+    let .Some(rest) = directive_rest(line) else { return .None }
+    if rest.starts_with("@input") { return .Some(rest[6..].trim().clone()) }
+    .None
+}
+
+priv fn output_directive(line: str) -> bool {
+    let .Some(rest) = directive_rest(line) else { return false }
+    rest.starts_with("@output")
+}
+
+priv fn ann_value(annotation: str) -> Option<std.json.Value> {
+    if annotation.is_empty() { return .None }
+    try { .Some(std.json.Value.parse(annotation)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn ann_str(annotation: str, key: str) -> Option<str> {
+    let .Some(v) = ann_value(annotation) else { return .None }
+    match v.get_view(key) { .Some(x) => x.as_str(), .None => .None }
+}
+
+pub fn ann_bool(annotation: str, key: str) -> Option<bool> {
+    let .Some(v) = ann_value(annotation) else { return .None }
+    match v.get_view(key) { .Some(x) => x.as_bool(), .None => .None }
+}
+
+priv fn inferred_kind(lit_type: str) -> str {
+    if lit_type == "float" { "number" } else { lit_type.clone() }
+}
+
+pub fn parse_inputs(src: str) -> Result<Vec<RunInput>, str> {
+    let out: Vec<RunInput> = []
+    let bom: u64 = if src.len() >= 3 && src.byte(0) == 0xef && src.byte(1) == 0xbb && src.byte(2) == 0xbf { 3 } else { 0 }
+    let start = skip_space(src, bom)
+    let (word, after_word) = read_name(src, start)
+    if word != "var" { return .Ok(move out) }
+    let open = skip_space(src, after_word)
+    if open >= src.len() || src.byte(open) != '{' { return .Err("expected '{' after DGL var") }
+    let lines = src.split("\n")
+    let at = open + 1
+    while true {
+        let p = skip_space(src, at)
+        if p >= src.len() { return .Err("unterminated DGL var block") }
+        if src.byte(p) == '}' { return .Ok(move out) }
+        let name_start = p
+        let (name, after_name) = read_name(src, name_start)
+        if name.is_empty() { return .Err("expected NAME = VALUE in the DGL var block") }
+        let eq = skip_space(src, after_name)
+        if eq >= src.len() || src.byte(eq) != '=' { return .Err("expected '=' after $name in the DGL var block") }
+        let lit = match scan_literal(src, eq + 1) { .Ok(l) => l, .Err(why) => return .Err("$name: $why") }
+        let line = line_of(src, name_start)
+        let annotation: str = ""
+        let is_output: bool = false
+        if line >= 2 && line - 2 < lines.len() {
+            if input_directive(lines[line - 2]) is .Some(raw) {
+                let .Some(v) = ann_value(raw) else { return .Err("line ${line - 1}: @input is not a JSON object") }
+                if !v.is_object() { return .Err("line ${line - 1}: @input is not a JSON object") }
+                annotation = raw
+            } else if output_directive(lines[line - 2]) {
+                is_output = true
+            }
+        }
+        let declared = ann_str(annotation, "type") ?? ""
+        let kind = if declared.is_empty() { inferred_kind(lit.kind.clone()) } else { declared }
+        let label = ann_str(annotation, "label") ?? name.clone()
+        out.push(RunInput {
+            name: name.clone(), kind, label, value: src[lit.inner_start..lit.inner_end].clone(), lit_type: lit.kind.clone(),
+            lit_start: lit.start, lit_end: lit.end, annotation, line, output: is_output,
+        })
+        let after = skip_space(src, lit.end)
+        if after < src.len() && src.byte(after) == ';' {
+            at = after + 1
+        } else {
+            at = after
+        }
+    }
+    .Ok(move out)
+}
+
+/// One `NAME=VALUE` argument of `--set`.
+pub struct SetArg { name: str, value: str }
+
+pub fn split_set(text: str) -> Result<SetArg, str> {
+    let pair = text.split_once("=") ?? std.text.Pair { before: "", after: "" }
+    if pair.after.is_empty() && !text.contains("=") { return .Err("--set is NAME=VALUE") }
+    if pair.before.is_empty() { return .Err("--set is NAME=VALUE") }
+    .Ok(SetArg { name: pair.before, value: pair.after })
+}
+
+/// Checks one value for a non-string default and returns the DGL literal to put in its place.
+pub fn value_for(lit_type: str, value: str) -> Result<str, str> {
+    if lit_type == "string" { return .Ok(std.json.encode(value)) }
+    let got = match scan_literal(value, 0) { .Ok(l) => l, .Err(why) => return .Err(why) }
+    let rest = skip_space(value, got.end)
+    if rest != value.len() { return .Err("expected a single DGL literal") }
+    if got.kind != lit_type { return .Err("expected a DGL $lit_type literal") }
+    .Ok(value[got.start..got.end].trim().clone())
+}
+
+struct Replacement { start: u64, end: u64, text: str }
+
+/// Replaces the var block literals that `sets` names. Names and types are checked against the script.
+pub fn apply_sets(src: str, sets: Vec<str>) -> Result<str, str> {
+    let inputs = match parse_inputs(src) { .Ok(v) => v, .Err(why) => return .Err(why) }
+    let parsed: Vec<SetArg> = []
+    for text in sets {
+        let arg = match split_set(text) { .Ok(a) => a, .Err(why) => return .Err(why) }
+        for old in parsed {
+            if old.name == arg.name { return .Err("--set ${arg.name} is given twice") }
+        }
+        parsed.push(arg)
+    }
+    let reps: Vec<Replacement> = []
+    for arg in parsed {
+        let found: bool = false
+        for i in 0..inputs.len() {
+            if inputs[i].name != arg.name { continue }
+            found = true
+            let text = match value_for(inputs[i].lit_type, arg.value) {
+                .Ok(t) => t,
+                .Err(why) => return .Err("invalid --set '${arg.name}': $why"),
+            }
+            let space = inputs[i].lit_end < src.len() && is_name_start(src.byte(inputs[i].lit_end))
+            reps.push(Replacement { start: inputs[i].lit_start, end: inputs[i].lit_end, text: if space { "$text " } else { text } })
+        }
+        if !found {
+            let names: Vec<str> = []
+            for input in inputs { names.push(input.name.clone()) }
+            return .Err(match nearest(arg.name, names) {
+                .Some(near) => "unknown name ${arg.name} in the script's var block; did you mean $near?",
+                .None => "unknown name ${arg.name} in the script's var block",
+            })
+        }
+    }
+    reps.sort_by { a, b => a.start.cmp(b.start) }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for r in reps {
+        out.push_str(src[at..r.start])
+        out.push_str(r.text)
+        at = r.end
+    }
+    out.push_str(src[at..src.len()])
+    .Ok(out.to_str() ?? "")
+}
+
+/// Parses one DGL literal as JSON text. Strings and numbers already match JSON; dicts and lists are walked.
+pub fn literal_json(text: str) -> Option<str> {
+    let got = match literal_json_at(text, 0) { .Ok(x) => x, .Err(_) => return .None }
+    if skip_space(text, got.1) != text.len() { return .None }
+    .Some(got.0)
+}
+
+priv fn literal_json_at(src: str, start: u64) -> Result<(str, u64), str> {
+    let at = skip_space(src, start)
+    if at >= src.len() { return .Err("expected a DGL literal") }
+    let c = src.byte(at)
+    if c == '"' {
+        let e = match skip_string(src, at) { .Ok(x) => x, .Err(why) => return .Err(why) }
+        return .Ok((src[at..e].clone(), e))
+    }
+    if c == '[' {
+        let out: Vec<str> = []
+        let p = at + 1
+        while true {
+            let q = skip_space(src, p)
+            if q >= src.len() { return .Err("unterminated DGL list") }
+            if src.byte(q) == ']' { return .Ok(("[${std.text.join(out, ",")}]", q + 1)) }
+            let item = match literal_json_at(src, q) { .Ok(x) => x, .Err(why) => return .Err(why) }
+            out.push(item.0)
+            let r = skip_space(src, item.1)
+            if r < src.len() && src.byte(r) == ',' { p = r + 1; continue }
+            if r < src.len() && src.byte(r) == ']' { return .Ok(("[${std.text.join(out, ",")}]", r + 1)) }
+            return .Err("expected ',' or ']' in DGL list")
+        }
+    }
+    if c == '{' {
+        let out: Vec<str> = []
+        let p = at + 1
+        while true {
+            let q = skip_space(src, p)
+            if q >= src.len() { return .Err("unterminated DGL dict") }
+            if src.byte(q) == '}' {
+                let body = std.text.join(out, ",")
+                return .Ok(("{${body}}", q + 1))
+            }
+            let (key, after_key) = read_name(src, q)
+            if key.is_empty() { return .Err("expected a name in DGL dict") }
+            let e = skip_space(src, after_key)
+            if e >= src.len() || src.byte(e) != '=' { return .Err("expected '=' in DGL dict") }
+            let val = match literal_json_at(src, e + 1) { .Ok(x) => x, .Err(why) => return .Err(why) }
+            out.push("${std.json.encode(key)}:${val.0}")
+            let r = skip_space(src, val.1)
+            if r < src.len() && src.byte(r) == ',' { p = r + 1; continue }
+            if r < src.len() && src.byte(r) == '}' {
+                let body = std.text.join(out, ",")
+                return .Ok(("{${body}}", r + 1))
+            }
+            return .Err("expected ',' or '}' in DGL dict")
+        }
+    }
+    let lit = match scan_literal(src, at) { .Ok(l) => l, .Err(why) => return .Err(why) }
+    if lit.start != at { return .Err("expected a DGL literal") }
+    let raw = src[lit.inner_start..lit.inner_end].trim()
+    if raw.starts_with("+") { return .Ok((raw[1..].trim().clone(), lit.end)) }
+    .Ok((raw.clone(), lit.end))
+}
+
+/// The string values of a string or a list of strings; empty for other literals.
+pub fn string_items(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(text) = literal_json(value) else { return out }
+    let read: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(v) = read else { return out }
+    match v {
+        .Str { value: s } => out.push(s.clone()),
+        .List { items } => {
+            for i in 0..items.len() {
+                let item = items.get(i)
+                if item.as_str() is .Some(s) { out.push(s.clone()) }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// Whether a variable names a picture or model file, so a relative `--set` value starts at the caller.
+pub fn file_input(input: RunInput) -> bool {
+    if input.output { return false }
+    if input.kind == "model" || input.kind == "image" || input.kind == "video" || input.kind == "audio" { return true }
+    (input.name.ends_with("_path") || input.name.ends_with("_paths")) && !input.name.contains("output")
+}
+
+/// Paths to model files that the script's var block names.
+pub fn model_candidates(inputs: Vec<RunInput>) -> Vec<str> {
+    let out: Vec<str> = []
+    for input in inputs {
+        if input.output { continue }
+        let by_name = input.name.ends_with("_path") || input.name.ends_with("_paths")
+            || input.name.contains("model") || input.name.contains("lora") || input.name == "weights"
+        let slot = input.kind == "model" || (input.kind == "text" && by_name) || (input.annotation.is_empty() && by_name)
+        if !slot { continue }
+        for item in string_items(input.value) {
+            if item.is_empty() { continue }
+            if input.kind == "model" || item == "models" || item.starts_with("models/") {
+                if !out.contains(item.clone()) { out.push(item.clone()) }
+            }
+        }
+    }
+    out
+}
+
+pub fn input_json(input: RunInput) -> str {
+    let def = literal_json(input.value) ?? std.json.encode(input.value)
+    let extra = ann_extra(input.annotation)
+    "{\"name\":${std.json.encode(input.name)},\"type\":${std.json.encode(input.kind)},\"label\":${std.json.encode(input.label)},\"default\":$def$extra}"
+}
+
+priv fn ann_extra(annotation: str) -> str {
+    if annotation.is_empty() { return "" }
+    let .Some(v) = ann_value(annotation) else { return "" }
+    let .Object { keys, values } = v else { return "" }
+    let out: str = ""
+    for i in 0..keys.len() {
+        let key: str = keys.get(i).clone()
+        if key == "type" || key == "label" { continue }
+        let val = values.get(i)
+        let field = if key == "default" { "itemDefault" } else { key.clone() }
+        out.push(",\"$field\":${std.json.encode(val)}")
+    }
+    out
+}
+
+pub fn list_json(inputs: Vec<RunInput>) -> str {
+    let rows: Vec<str> = []
+    for input in inputs { rows.push(input_json(input)) }
+    "[${std.text.join(rows, ",")}]"
+}
+
+pub fn list_text(inputs: Vec<RunInput>) -> str {
+    let rows: Vec<str> = []
+    for input in inputs {
+        let label = if input.label == input.name { "" } else { ", ${input.label}" }
+        rows.push("${input.name} = ${input.value}  (${input.kind}$label)")
+    }
+    std.text.join(rows, "\n")
+}
+
+pub fn wrong_run(j: Job) -> Option<str> {
+    if j.script.is_empty() || j.script.contains("\n") { return .Some("the script is empty or has a newline") }
+    if !(j.priority == "interactive" || j.priority == "normal" || j.priority == "batch") {
+        return .Some("priority is interactive, normal or batch")
+    }
+    if parse_span(j.warm) is .None { return .Some("warm is a time such as 90s or 15m, at most 2h") }
+    if parse_span(j.timeout) is .None { return .Some("timeout is a time such as 30m, at most 2h") }
+    if !j.id.is_empty() && !id_ok(j.id) { return .Some("id is 1 to 64 letters, digits, - and _") }
+    if j.takes != 1 { return .Some("run makes one script") }
+    let seen: Vec<str> = []
+    for text in j.sets {
+        let arg = match split_set(text) { .Ok(a) => a, .Err(why) => return .Some(why) }
+        if seen.contains(arg.name.clone()) { return .Some("--set ${arg.name} is given twice") }
+        seen.push(arg.name)
+    }
+    .None
+}
+
+pub fn event_done_run(j: Job, files: Vec<str>, seconds: f64, warm: bool, facts: str) -> str {
+    let quoted: Vec<str> = []
+    for f in files { quoted.push(std.json.encode(f)) }
+    "{\"event\":\"done\",\"id\":${std.json.encode(j.id)},\"files\":[${std.text.join(quoted, ",")}],\"seconds\":$seconds,\"warm\":$warm,\"facts\":$facts}"
+}
+
+pub fn path_absolute(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() || path.byte(0) == '/' { return path.clone() }
+    try { std.path.resolve(path)? } catch { std.sys.IoError { .. } => path.clone() }
+}
+
+/// The size and time of the file itself: a model folder may hold links.
+pub fn stat_of(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(std.path.resolve(path)?)?
+}
+
+pub fn path_readable(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let real: str = try { std.path.resolve(path)? } catch { std.sys.IoError { .. } => return false }
+    try {
+        let kind = std.sys.Fs.stat(real)?.kind
+        kind is .File || kind is .Dir
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Resolves relative picture and model paths of `--set` against the caller's working folder.
+pub fn resolve_set_inputs(inputs: Vec<RunInput>, sets: Vec<str>) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for text in sets {
+        let arg = match split_set(text) { .Ok(a) => a, .Err(why) => return .Err(why) }
+        for old in out {
+            let had = match split_set(old.clone()) { .Ok(a) => a, .Err(_) => SetArg { name: "", value: "" } }
+            if had.name == arg.name { return .Err("--set ${arg.name} is given twice") }
+        }
+        let value: str = arg.value.clone()
+        for input in inputs {
+            if input.name != arg.name { continue }
+            if !file_input(input) { continue }
+            if input.lit_type == "string" {
+                value = path_absolute(arg.value)
+            } else if input.lit_type == "list" {
+                let trimmed = arg.value.trim()
+                if trimmed.starts_with("[") {
+                    if literal_json(arg.value) is .Some(text_json) {
+                        let read: Option<std.json.Value> = try { .Some(std.json.Value.parse(text_json)?) } catch { std.json.Bad { .. } => .None }
+                        if read is .Some(.List { .. }) {
+                            let each: Vec<str> = []
+                            let all_strings: bool = true
+                            for item in string_items(arg.value) { each.push(path_absolute(item)) }
+                            let count: u64 = match read {
+                                .Some(.List { items }) => items.len(),
+                                _ => 0,
+                            }
+                            let strings: u64 = string_items(arg.value).len()
+                            if strings != count && count != 0 { all_strings = false }
+                            if all_strings && (count == 0 || strings == count) { value = std.json.encode(each) }
+                        }
+                    }
+                }
+            }
+        }
+        out.push("${arg.name}=$value")
+    }
+    .Ok(move out)
+}
+
+/// Absolute files that `--set` names as pictures or models.
+pub fn named_files(inputs: Vec<RunInput>, sets: Vec<str>) -> Vec<str> {
+    let set_names: Vec<str> = []
+    for text in sets {
+        if split_set(text) is .Ok(arg) { set_names.push(arg.name) }
+    }
+    let out: Vec<str> = []
+    for input in inputs {
+        if !file_input(input) || !set_names.contains(input.name.clone()) { continue }
+        for item in string_items(input.value) {
+            if item.starts_with("/") && !out.contains(item.clone()) { out.push(item.clone()) }
+        }
+    }
+    out
+}
+
+/// Model paths from the var block that do not exist, with the path as the script names it.
+pub fn missing_models(inputs: Vec<RunInput>, model_root: str, run_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let missing: Vec<str> = []
+    let candidates = model_candidates(inputs)
+    for i in 0..candidates.len() {
+        let item: str = candidates.get_cloned(i) ?? ""
+        let actual: str = if item == "models" {
+            "${model_root}"
+        } else if item.starts_with("models/") {
+            "$model_root/${item[7..]}"
+        } else if item.byte(0) == '/' {
+            "${item}"
+        } else {
+            "$run_dir/$item"
+        }
+        if !path_readable(actual) {
+            let seen: bool = false
+            for old in missing { if old == item { seen = true } }
+            if !seen { missing.push(item) }
+        }
+    }
+    missing
+}
+
+pub fn paths_json(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let read: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(.List { items }) = read else { return out }
+    for i in 0..items.len() {
+        let item = items.get(i)
+        if item.as_str() is .Some(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(path) ?? ()
+}
+
+priv fn move_private_files(dir: str, id: str, run_dir: str, saved: Vec<str>) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let prefix = "$run_dir/"
+    for path in saved {
+        if !path.starts_with(prefix) { return .None }
+        let rel = path[prefix.len()..].clone()
+        if rel.is_empty() || rel.contains("..") { return .None }
+        let target = "$dir/out/$id/$rel"
+        let parent: str = try { std.path.parent(target.clone())? } catch { std.NotFound { .. } => "$dir/out/$id" }
+        std.sys.Fs.make_dir_all(parent) ?? ()
+        let moved: bool = try { std.sys.Fs.rename(path.clone(), target.clone())?; true } catch { std.sys.IoError { .. } => false }
+        if !moved { return .None }
+        out.push(target)
+    }
+    remove_tree_quiet(run_dir)
+    .Some(move out)
+}
+
+/// Runs one script job in the worker. It uses the same queue, events and ledger as a drawing.
+pub fn run_job(dir: str, p: Places, job: Job, tune: Tune, mut loaded: str, mut loaded_key: str) needs { Tool, Engine } {
+    let began = now_ms()
+    let owner: str = if job.private { live_file(dir, job.id) } else { "" }
+    if job.private && Engine.lives(owner) == 0 { write_failed(dir, job, .Stopped); return }
+    Engine.watch(cancel_file(dir, job.id), owner)
+    Engine.preview_want(if job.preview { 1 } else { 0 })
+    std.sys.Fs.remove("$dir/preview.png") ?? ()
+    std.sys.Fs.remove("$dir/progress") ?? ()
+    std.sys.Fs.remove("$dir/files") ?? ()
+    let source: str = try { std.sys.Fs.read_text(job.script)? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => {
+            write_failed(dir, job, .Input)
+            return
+        },
+    }
+    // A picture's path never goes into a failure message for an upscale job.
+    let hides_why = job.private || source.contains("# kiln-upscale")
+    let rewritten = match apply_sets(source, job.sets.clone()) {
+        .Ok(s) => s,
+        .Err(_) => { write_failed(dir, job, .Input); return },
+    }
+    let inputs: Vec<RunInput> = match parse_inputs(rewritten.clone()) { .Ok(v) => v, .Err(_) => [] }
+    let named = named_files(inputs, job.sets.clone())
+    // The models stay for the same script with the same files. An empty recipe name keeps the key apart from a drawing's.
+    let key = "|${job.script}|${std.text.join(model_candidates(inputs), "|")}"
+    let cold = loaded != tune.vram || loaded_key != key
+    let switched = loaded_key.is_empty() || loaded_key == key || Engine.unload() == 0
+    if !switched || (loaded != tune.vram && Engine.vram(tune.vram) != 0) {
+        write_failed(dir, job, kind_of(read_or_empty("$dir/error")))
+        return
+    }
+    loaded = tune.vram.clone()
+    loaded_key = key
+    let run_dir = path_absolute("$dir/runs/${job.id}")
+    let model_root = path_absolute(p.models)
+    remove_tree_quiet(run_dir)
+    std.sys.Fs.make_dir_all("$run_dir/output") ?? ()
+    if Engine.link(model_root, "$run_dir/models") != 0 {
+        write_failed(dir, job, .Engine)
+        return
+    }
+    let named_text = std.text.join(named, "\n")
+    let span = parse_span(job.timeout) ?? 1_800_000
+    let seconds = span / 1000
+    let limit_s: u64 = if seconds < 1 { 1 } else { seconds }
+    let embed: u32 = if job.embed { 1 } else { 0 }
+    let yields: u32 = if job.priority == "interactive" { 0 } else { 1 }
+    let ended = Engine.run_script(rewritten, run_dir.clone(), model_root, named_text, limit_s.to_u32(), embed, yields)
+    if ended == GAVE_WAY {
+        remove_tree_quiet(run_dir)
+        std.sys.Fs.rename("$dir/running/${job.id}.json", "$dir/queue/${job.id}.json") ?? ()
+        return
+    }
+    if ended != 0 {
+        if job.private { remove_tree_quiet(run_dir) }
+        // The engine names the line that failed. Who runs a script needs it, except in a private run.
+        let why = read_or_empty("$dir/error").trim()
+        let kind = kind_of(why)
+        if hides_why || why.is_empty() || kind is .Stopped { write_failed(dir, job, kind) } else { write_last(dir, job, event_failed_why(job.id, kind, why)) }
+        std.sys.Fs.remove(cancel_file(dir, job.id)) ?? ()
+        return
+    }
+    let saved = paths_json(read_or_empty("$dir/files"))
+    std.sys.Fs.remove("$dir/files") ?? ()
+    if saved.is_empty() {
+        if job.private { remove_tree_quiet(run_dir) }
+        write_last(dir, job, event_failed_why(job.id, .Engine, "The script saved no file."))
+        std.sys.Fs.remove(cancel_file(dir, job.id)) ?? ()
+        return
+    }
+    let final_files: Vec<str> = if job.private {
+        match move_private_files(dir, job.id.clone(), run_dir.clone(), saved) {
+            .Some(f) => f,
+            .None => {
+                remove_tree_quiet(run_dir)
+                write_failed(dir, job, .Engine)
+                std.sys.Fs.remove(cancel_file(dir, job.id)) ?? ()
+                return
+            },
+        }
+    } else {
+        saved
+    }
+    let seconds = (now_ms() - began).to_f64() / 1000.0
+    let engine_version = read_or_empty("${p.engine}/version").trim()
+    let facts = "{\"kiln\":\"$VERSION\",\"engine\":${std.json.encode(engine_version)},\"script\":${std.json.encode(job.script)},\"timeout\":${std.json.encode(job.timeout)}}"
+    let last = event_done_run(job, final_files, seconds, !cold, facts)
+    write_last(dir, job, last)
+    let warm_ms = parse_span(job.warm) ?? 0
+    ask_to_stay(dir, Stay { until: now_ms() + warm_ms, priority: job.priority.clone(), vram: tune.vram.clone(), now: false, recipe: "" })
+    std.sys.Fs.remove(cancel_file(dir, job.id)) ?? ()
+}
+
+pub fn run_verb(dir: str, p: Parsed) -> u8 needs { Tool, Engine } {
+    Engine.catch_end()
+    let as_json = has(p, "--json")
+    if p.words.len() != 1 { say("run needs one script"); return 2 }
+    let script_arg = p.words[0].clone()
+    let script_path = path_absolute(script_arg.clone())
+    let source: str = try { std.sys.Fs.read_text(script_path.clone())? } catch {
+        std.sys.IoError { .. } => { say("cannot read the script $script_arg"); return 2 },
+        std.Malformed { .. } => { say("the script is not UTF-8"); return 2 },
+    }
+    let inputs = match parse_inputs(source.clone()) {
+        .Ok(v) => v,
+        .Err(why) => { say("the script does not parse: $why"); return 2 },
+    }
+    if !script_parses(source.clone()) { say("the script does not parse"); return 2 }
+    let sets = match resolve_set_inputs(inputs.clone(), many(p, "--set")) {
+        .Ok(v) => v,
+        .Err(why) => { say(why); return 2 },
+    }
+    let rewritten = match apply_sets(source.clone(), sets.clone()) {
+        .Ok(s) => s,
+        .Err(why) => { say(why); return 2 },
+    }
+    if has(p, "--list") {
+        let shown: Vec<RunInput> = match parse_inputs(rewritten) { .Ok(v) => v, .Err(_) => inputs }
+        if as_json { print(list_json(shown)) } else { print(list_text(shown)) }
+        return 0
+    }
+    let tune: Tune = match tune_now() { .Ok(t) => t, .Err(why) => { say(why); return 2 } }
+    let place = places(dir)
+    let lib = "${place.engine}/libstable-diffusion.so"
+    if exists(lib) {
+        let errpath = "$dir/check-${std.sys.Process.pid()}"
+        let checked = Engine.check(lib, rewritten.clone(), errpath.clone())
+        if checked == 1 {
+            let why = read_or_empty(errpath).trim()
+            std.sys.Fs.remove(errpath) ?? ()
+            if why.is_empty() { say("the script does not parse") } else { say("the script does not parse: $why") }
+            return 2
+        }
+        std.sys.Fs.remove(errpath) ?? ()
+    }
+    let now = now_ms()
+    let stem = "$now-${std.sys.Process.pid()}"
+    let base = default_job()
+    base.script = script_path.clone()
+    base.sets = sets.clone()
+    base.timeout = one(p, "--timeout") ?? "30m"
+    if one(p, "--priority") is .Some(v) { base.priority = v }
+    if one(p, "--warm") is .Some(v) { base.warm = v }
+    if one(p, "--why") is .Some(v) { base.why = v }
+    if one(p, "--id") is .Some(v) { base.id = v }
+    base.embed = has(p, "--embed")
+    base.private = has(p, "--private")
+    base.preview = has(p, "--preview")
+    if base.private && has(p, "--detach") { say("a private picture ends with its caller, so it cannot be detached"); return 2 }
+    let job = resolve_job(base.clone(), 0)
+    job.id = if !base.id.is_empty() { base.id.clone() } else { stem.clone() }
+    if wrong_run(job) is .Some(why) { say(why); return 2 }
+    make_folders(dir)
+    if exists("$dir/queue/${job.id}.json") || exists("$dir/running/${job.id}.json") {
+        say("a job with the id ${job.id} is already in work")
+        return 2
+    }
+    if event_is_done(read_or_empty("$dir/done/${job.id}.json")) { say("the id ${job.id} already has a picture"); return 2 }
+    std.sys.Fs.remove("$dir/done/${job.id}.json") ?? ()
+    let run_dir = path_absolute("$dir/runs/${job.id}")
+    let model_root = path_absolute(place.models)
+    let inputs_final: Vec<RunInput> = match parse_inputs(rewritten) { .Ok(v) => v, .Err(_) => inputs }
+    let missing = missing_models(inputs_final, model_root, run_dir)
+    if !missing.is_empty() {
+        say("missing model files: ${std.text.join(missing, ", ")}")
+        return 2
+    }
+    if Engine.live(live_file(dir, job.id)) != 0 {
+        say("a job with the id ${job.id} is already in work")
+        return 2
+    }
+    std.sys.write_text("$dir/label", one(p, "--label") ?? "kiln") ?? ()
+    let ahead = ids_in(dir, "running").len() + ids_in(dir, "queue").len()
+    match submit(dir, [job.clone()], tune) {
+        .Refused(why) => { say(why); return 2 },
+        .NoWorker(why) => {
+            fail_jobs(dir, [job.clone()], .Engine, why)
+            if as_json {
+                event(read_or_empty("$dir/done/${job.id}.json"))
+            } else if has(p, "--detach") {
+                say(why)
+            } else {
+                say("${job.id}: $why")
+            }
+            if job.private { clear_private(dir, job.id) } else { tidy(dir, job.id) }
+            return 1
+        },
+        .Queued => {},
+    }
+    if has(p, "--detach") {
+        std.sys.Fs.remove(live_file(dir, job.id)) ?? ()
+        print(job.id)
+        return 0
+    }
+    let code = follow(dir, [job.clone()], [ahead], as_json)
+    if job.private { clear_private(dir, job.id) } else { tidy(dir, job.id) }
+    code
+}
+
+priv fn walk_templates(dir: str) -> Result<(u64, u64), str> needs { std.sys.Fs } {
+    let files: u64 = 0
+    let good: u64 = 0
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let path = "$dir/${e.name}"
+        if e.kind is .Dir {
+            match walk_templates(path) {
+                .Ok(more) => { files += more.0; good += more.1 },
+                .Err(why) => return .Err(why),
+            }
+        } else if e.name.ends_with(".dgl") {
+            files += 1
+            let text: str = try { std.sys.Fs.read_text(path)? } catch {
+                std.sys.IoError { .. } => return .Err("cannot read $path"),
+                std.Malformed { .. } => return .Err("$path is not UTF-8"),
+            }
+            match parse_inputs(text) {
+                .Ok(inputs) => {
+                    if !script_parses(text) { return .Err("$path does not parse") }
+                    for input in inputs { let _ = input_json(input) }
+                    good += 1
+                },
+                .Err(why) => return .Err("$path: $why"),
+            }
+        }
+    }
+    .Ok((files, good))
+}
+
+test "model candidates map to the model folder and name every missing file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/m/vae")?
+        std.sys.Fs.make_dir_all("/m/diffusion_models")?
+        std.sys.write_text("/m/vae/yes.safetensors", "x")?
+        std.sys.write_text("/m/diffusion_models/no.gguf", "x")?
+        let src = "var {\n    # @input {\"type\":\"model\"}\n    a = \"models/vae/yes.safetensors\"\n    # @input {\"type\":\"model\"}\n    b = \"models/diffusion_models/miss.gguf\"\n    # @input {\"type\":\"model\",\"list\":true}\n    c = [\"models/vae/no2.safetensors\"]\n    # @output {\"label\":\"Output\"}\n    output_path = \"output/x_%05d.png\"\n}\n"
+        let inputs: Vec<RunInput> = match parse_inputs(src) { .Ok(v) => v, .Err(_) => [] }
+        let missing = missing_models(inputs, "/m", "/r")
+        assert missing == ["models/diffusion_models/miss.gguf", "models/vae/no2.safetensors"]
+    }
+}
+
+test "all engine templates parse" {
+    provide { std.sys.Host } {
+        // `KILN_TEMPLATES` names the `dgl-templates` folder of an engine checkout at the pinned commit.
+        let dir = std.sys.Env.var("KILN_TEMPLATES") ?? ""
+        let present = !dir.is_empty() && (std.sys.Fs.exists(dir) ?? false)
+        if present {
+            let got: (u64, u64) = match walk_templates(dir) { .Ok(x) => x, .Err(why) => { dbg(why.clone()); (0, 0) } }
+            assert got.0 == 139 && got.1 == 139
+        } else {
+            assert !present
+        }
+    }
+}
+
+test "lists, model paths and annotations" {
+    let src = "var {\n    # @input {\"type\":\"model\",\"label\":\"Diffusion model\",\"category\":\"diffusion_models\"}\n    model_path = \"models/diffusion_models/x.gguf\"\n    # @input {\"type\":\"integer\"}\n    seed = 42\n    # @output {\"label\":\"Output\"}\n    output_path = \"output/x_%05d.png\"\n    settings = {\n        steps = 20,\n        cfg = 7.0\n    }\n}\n"
+    let got = match parse_inputs(src) { .Ok(v) => v, .Err(_) => [] }
+    assert got.len() == 4
+    assert file_input(got[0]) && !file_input(got[1]) && !file_input(got[2]) && !file_input(got[3])
+    assert model_candidates(got) == ["models/diffusion_models/x.gguf"]
+    let prompt_src = "var {\n    # @input {\"type\":\"textarea\"}\n    prompt = \"models/not-a-model\"\n}\nfn main() { return {} }\n"
+    let ps: Vec<RunInput> = match parse_inputs(prompt_src) { .Ok(v) => v, .Err(_) => [] }
+    assert model_candidates(ps) == []
+    assert input_json(got[1]) == "{\"name\":\"seed\",\"type\":\"integer\",\"label\":\"seed\",\"default\":42}"
+    assert input_json(got[3]).contains("\"default\":{\"steps\":20,\"cfg\":7.0}")
+    assert list_json(got).starts_with("[{") && list_text(got).contains("model_path = ")
+}
+
+/// A light syntax guard for a script: balanced delimiters and a `fn main` entry point.
+pub fn script_parses(src: str) -> bool {
+    balanced_delims(src) && has_main(src)
+}
+
+priv fn balanced_delims(src: str) -> bool {
+    let stack: Vec<u8> = []
+    let at: u64 = 0
+    while at < src.len() {
+        let c = src.byte(at)
+        if c == '"' {
+            match skip_string(src, at) { .Ok(e) => at = e, .Err(_) => return false }
+            continue
+        }
+        if c == '#' {
+            while at < src.len() && src.byte(at) != '\n' { at += 1 }
+            continue
+        }
+        if c == '/' && at + 1 < src.len() && src.byte(at + 1) == '/' {
+            while at < src.len() && src.byte(at) != '\n' { at += 1 }
+            continue
+        }
+        if c == '[' { stack.push(']'); at += 1; continue }
+        if c == '{' { stack.push('}'); at += 1; continue }
+        if c == '(' { stack.push(')'); at += 1; continue }
+        if c == ']' || c == '}' || c == ')' {
+            if stack.is_empty() || stack[stack.len() - 1] != c { return false }
+            let _ = stack.pop() ?? 0
+            at += 1
+            continue
+        }
+        at += 1
+    }
+    stack.is_empty()
+}
+
+priv fn has_main(src: str) -> bool {
+    let at: u64 = 0
+    while at < src.len() {
+        let c = src.byte(at)
+        if c == '"' {
+            match skip_string(src, at) { .Ok(e) => at = e, .Err(_) => return false }
+            continue
+        }
+        if c == '#' {
+            while at < src.len() && src.byte(at) != '\n' { at += 1 }
+            continue
+        }
+        if c == '/' && at + 1 < src.len() && src.byte(at + 1) == '/' {
+            while at < src.len() && src.byte(at) != '\n' { at += 1 }
+            continue
+        }
+        if is_name_start(c) {
+            let (word, after) = read_name(src, at)
+            at = after
+            if word == "fn" {
+                let p = skip_space(src, at)
+                let (name, end) = read_name(src, p)
+                let open = skip_space(src, end)
+                if name == "main" && open < src.len() && src.byte(open) == '(' { return true }
+            }
+            continue
+        }
+        at += 1
+    }
+    false
+}
+
+test "var block literals, comments, multi-line dicts and annotations" {
+    let src = "var {\n    # @input {\"type\":\"integer\",\"label\":\"Seed\"}\n    seed = 42\n    # @input {\"type\":\"textarea\",\"label\":\"Prompt\"}\n    prompt = \"a cat\"\n    size = [512, 512]\n    settings = {\n        steps = 20,\n        cfg = 7.0\n    }\n}\nfn main() { return {} }\n"
+    let got = match parse_inputs(src) { .Ok(v) => v, .Err(_) => [] }
+    assert got.len() == 4
+    assert got[0].name == "seed" && got[0].kind == "integer" && got[0].label == "Seed" && got[0].value == "42"
+    assert got[1].name == "prompt" && got[1].kind == "textarea" && got[1].value == "\"a cat\""
+    assert got[2].name == "size" && got[2].kind == "list" && got[2].label == "size"
+    assert got[3].name == "settings" && got[3].kind == "dict"
+    assert parse_inputs("fn main() { return {} }") is .Ok(_)
+    assert parse_inputs("var { seed = }") is .Err(_)
+}
+
+test "a script needs fn main and balanced delimiters" {
+    assert script_parses("var { seed = 1 }\nfn main() { return {} }")
+    assert !script_parses("this is not a script") && !script_parses("fn main() { return {} ")
+    assert script_parses("fn main() { return {a = \"}\"} }")
+    assert !script_parses("fn main() { return {a = 1 }")
+}
+
+test "sets replace the named literals and refuse unknown names and wrong types" {
+    let src = "var {\n    seed = 42\n    prompt = \"a cat\"\n    size = [512, 512]\n}\nfn main() { return {} }\n"
+    let one = match move apply_sets(src, ["seed=7", "prompt=a \"red\" fox"]) { .Ok(s) => s, .Err(_) => "" }
+    assert one.contains("seed = 7\n") && one.contains("prompt = \"a \\\"red\\\" fox\"") && one.contains("size = [512, 512]")
+    assert apply_sets(src, ["seed=7.0"]) is .Err(_)
+    assert apply_sets(src, ["nose=7"]) is .Err(_)
+    assert apply_sets(src, ["seed=7", "seed=8"]) is .Err(_)
+    assert apply_sets(src, ["seed=7", "other=1"]) is .Err(_)
+    let list_set = match move apply_sets(src, ["size=[1, 2]"]) { .Ok(s) => s, .Err(_) => "" }
+    assert list_set.contains("size = [1, 2]")
+}
+
+test "non-string values keep the default's type" {
+    assert value_for("integer", "7") is .Ok("7")
+    assert value_for("integer", "7.0") is .Err(_)
+    assert value_for("float", "7.0") is .Ok("7.0")
+    assert value_for("boolean", "true") is .Ok("true")
+    assert value_for("list", "[1, 2]") is .Ok("[1, 2]")
+    assert value_for("string", "7") is .Ok("\"7\"")
+    assert value_for("string", "a \"b\"") is .Ok("\"a \\\"b\\\"\"")
+}

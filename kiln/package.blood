@@ -1,0 +1,10 @@
+/// Local pictures for agents: a folder of jobs and one worker that holds the models.
+Package {
+    name: "kiln"
+    entry: "kiln.main"
+    deps: []
+    ffi: Ffi {
+        symbols: ["kiln_*"]
+        linux: Link { c_sources: ["engine.c", "png.c", "join.c"], c_flags: ["-std=c2x", "-D_GNU_SOURCE"], libs: ["dl", "z", "pthread"] }
+    }
+}

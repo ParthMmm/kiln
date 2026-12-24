@@ -1,0 +1,17 @@
+# kiln-upscale
+var {
+    # @input {"type":"model","label":"Upscaler"}
+    upscaler_path = ""
+    # @input {"type":"image","label":"Picture"}
+    input_path = ""
+    # @output {"label":"Upscaled picture"}
+    output_path = "output/upscaled.png"
+}
+
+fn main() {
+    upscaler = load_upscaler(upscaler_path)
+    image = image::load(input_path)
+    output = upscale(upscaler, image)
+    saved_path = image::save(output_path, output)
+    return {output_path = saved_path}
+}

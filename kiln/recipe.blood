@@ -1,0 +1,684 @@
+/// What a recipe allows, and the engine scripts that draw each family.
+namespace kiln
+
+pub const VERSION: str = "0.4.0"
+
+/// The defaults of `Job`; a test holds them together.
+pub const BASE: str = "moss_image_sft_int8_convrot.safetensors"
+pub const TEXT_ENCODER: str = "qwen3.5_9b_w4a8_gptq.safetensors"
+pub const VAE: str = "flux2-vae.safetensors"
+/// GiB for models and work when LoRAs are merged. The process takes up to 0.65 more, 11.85 in all (measured). Without a limit the engine keeps
+/// the clean weights, 4.4 GiB, on the card beside the merged ones.
+pub const MERGE_VRAM: str = "11.2"
+pub const UPSCALER: str = "2xNomosUni_span_merged.safetensors"
+
+pub struct Places { dir: str, models: str, engine: str, out: str }
+
+/// What a family of models knows: its defaults, and whether its weights live in main memory.
+pub struct Family { sampler: str, scheduler: str, shift: f64, params_cpu: bool }
+
+pub fn family_of(name: str) -> Option<Family> {
+    if name == "moss_image" { return .Some(Family { sampler: "er_sde", scheduler: "discrete", shift: 5.0, params_cpu: false }) }
+    if name == "z_image" { return .Some(Family { sampler: "euler", scheduler: "discrete", shift: 3.0, params_cpu: true }) }
+    if name == "flux2_klein" { return .Some(Family { sampler: "euler", scheduler: "flux2", shift: 1.0, params_cpu: true }) }
+    .None
+}
+
+/// How things stood when the drawing of a picture began. `why` says why the models were not loaded: `first`,
+/// `idle` (the warm time was over), `card` (given back for somebody), `stopped`, `lost` (the worker or the
+/// machine ended without a word), `limit` (another VRAM limit) or `model` (another recipe); empty when they were.
+pub struct Start { waiting: f64 = 0.0, joining: f64 = 0.0, why: str = "", free_vram_mib: u64 = 0, free_ram_mib: u64 = 0, cpu_pressure: f64 = 0.0 }
+
+/// The files a job reads, found in the model folders and the places beside the engine.
+pub struct ModelPaths {
+    base: str,
+    text_encoder: str,
+    vae: str,
+    tokenizer: str,
+    upscaler: str,
+    loras: Vec<str>,
+}
+
+pub fn effective_sampler(r: Recipe) -> str {
+    match r.defaults.sampler.clone() {
+        .Some(s) => s,
+        .None => match family_of(r.family) { .Some(f) => f.sampler.clone(), .None => "er_sde" },
+    }
+}
+
+pub fn effective_scheduler(r: Recipe) -> str {
+    match r.defaults.scheduler.clone() {
+        .Some(s) => s,
+        .None => match family_of(r.family) { .Some(f) => f.scheduler.clone(), .None => "discrete" },
+    }
+}
+
+pub fn effective_shift(r: Recipe) -> f64 {
+    match r.defaults.shift {
+        .Some(x) => x,
+        .None => match family_of(r.family) { .Some(f) => f.shift, .None => 5.0 },
+    }
+}
+
+priv fn number_text(v: f64) -> str {
+    let n = v.to_u64()
+    if v == n.to_f64() { "$n" } else { "$v" }
+}
+
+priv fn size_ok(n: u64) -> bool { n >= 256 && n <= 2048 && n % 16 == 0 }
+
+/// A model file name goes into a script, a path and a label, so it may not leave its folder or hold control characters.
+priv fn name_ok(name: str) -> bool {
+    if name.is_empty() || name.contains("/") || name.contains("\\") || name.contains("\"") || name.contains("..") { return false }
+    for c: u32 in name.chars() {
+        if c < 0x20 || (c >= 0x7f && c <= 0x9f) { return false }
+    }
+    true
+}
+
+priv fn lora_name_ok(name: str) -> bool {
+    name.ends_with(".safetensors") && name_ok(name)
+}
+
+pub fn id_ok(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+pub fn sampler_names() -> Vec<str> {
+    let out: Vec<str> = [
+        "euler", "euler_a", "heun", "dpm2", "dpm++2s_a", "dpm++2m", "dpm++2mv2", "ipndm", "ipndm_v",
+        "lcm", "ddim_trailing", "tcd", "res_multistep", "res_2s", "er_sde", "euler_cfg_pp",
+        "euler_a_cfg_pp", "euler_ge", "dpm++2m_sde", "dpm++2m_sde_bt", "lms",
+    ]
+    out
+}
+
+pub fn scheduler_names() -> Vec<str> {
+    let out: Vec<str> = [
+        "discrete", "karras", "exponential", "ays", "gits", "sgm_uniform", "simple", "smoothstep",
+        "kl_optimal", "lcm", "bong_tangent", "ltx2", "logit_normal", "flux2", "flux", "beta", "llada_image",
+    ]
+    out
+}
+
+priv fn names_list(names: Vec<str>) -> str {
+    std.text.join(names, ", ")
+}
+
+pub fn sampler_known(name: str) -> bool {
+    for n in sampler_names() { if n == name { return true } }
+    false
+}
+
+pub fn scheduler_known(name: str) -> bool {
+    for n in scheduler_names() { if n == name { return true } }
+    false
+}
+
+priv fn word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// The word BREAK in capitals sets a negative weight in the engine, so it is refused.
+pub fn has_break(text: str) -> bool {
+    let target = "BREAK"
+    let n = text.len()
+    let m = target.len()
+    if n < m { return false }
+    let i: u64 = 0
+    while i + m <= n {
+        let same: bool = true
+        for k in 0..m { if text.byte(i + k) != target.byte(k) { same = false } }
+        if same {
+            let left = i == 0 || !word_byte(text.byte(i - 1))
+            let right = i + m >= n || !word_byte(text.byte(i + m))
+            if left && right { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// The options of `draw` that this recipe can follow, with their defaults.
+pub fn takes_json(r: Recipe) -> str {
+    let parts: Vec<str> = [
+        "\"base\":${std.json.encode(r.files.base.file)}",
+        "\"textEncoder\":${std.json.encode(r.files.text_encoder.file)}",
+        "\"vae\":${std.json.encode(r.files.vae.file)}",
+        "\"width\":${r.defaults.width}",
+        "\"height\":${r.defaults.height}",
+        "\"steps\":${r.defaults.steps}",
+        "\"cfg\":${r.defaults.cfg}",
+        "\"cache\":${r.defaults.cache}",
+        "\"sampler\":${std.json.encode(effective_sampler(r))}",
+        "\"scheduler\":${std.json.encode(effective_scheduler(r))}",
+        "\"upscale\":${r.defaults.upscale}",
+        "\"image\":\"\"",
+        "\"strength\":0.6",
+        "\"mask\":\"\"",
+    ]
+    if r.family == "flux2_klein" { parts.push("\"edit\":\"\"") }
+    if r.defaults.cfg > 1.0 { parts.push("\"negative\":\"\"") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn sqrt_lo(x: f64) -> f64 {
+    if x <= 0.0 { return 0.0 }
+    let g = if x > 1.0 { x } else { 1.0 }
+    let i: u64 = 0
+    while i < 32 {
+        g = (g + x / g) / 2.0
+        i += 1
+    }
+    g
+}
+
+priv fn round16(v: f64) -> u64 {
+    let q = v / 16.0
+    let n = q.to_u64()
+    let frac = q - n.to_f64()
+    let r = if frac >= 0.5 { n + 1 } else { n }
+    let p = r * 16
+    if p < 256 { 256 } else if p > 2048 { 2048 } else { p }
+}
+
+/// The size that a picture starts at: its own, smaller when it has more pixels than the recipe's size,
+/// each side rounded to a multiple of 16 from 256 to 2048.
+pub fn fit_image_size(w: u64, h: u64, recipe_w: u64, recipe_h: u64) -> (u64, u64) {
+    if w == 0 || h == 0 || recipe_w == 0 || recipe_h == 0 { return (recipe_w, recipe_h) }
+    let area = w.to_f64() * h.to_f64()
+    let target = recipe_w.to_f64() * recipe_h.to_f64()
+    let scale = if area > target { sqrt_lo(target / area) } else { 1.0 }
+    (round16(w.to_f64() * scale), round16(h.to_f64() * scale))
+}
+
+pub fn wrong_with(r: Recipe, j: Job) -> Option<str> {
+    if j.prompt.trim().is_empty() { return .Some("the prompt is empty") }
+    if family_of(r.family) is .None { return .Some("recipe ${r.name} has family \"${r.family}\", which kiln does not know") }
+    if !j.edit.is_empty() && !j.image.is_empty() { return .Some("--edit and --image cannot be used together") }
+    if !j.mask.is_empty() && j.image.is_empty() { return .Some("--mask needs --image") }
+    if j.image.is_empty() && j.strength != 0.6 { return .Some("--strength needs --image") }
+    if !j.edit.is_empty() && !j.mask.is_empty() { return .Some("--mask needs --image") }
+    if !j.edit.is_empty() && r.family != "flux2_klein" {
+        return .Some("recipe ${r.name} cannot edit; recipes that can edit: flux2-klein-4b")
+    }
+    if !j.mask.is_empty() && j.upscale { return .Some("--mask keeps the size of the picture, so --upscale cannot be used with it") }
+    if j.strength <= 0.0 || j.strength > 1.0 { return .Some("strength is above 0, at most 1") }
+    if j.mask.is_empty() {
+        if !size_ok(j.width) || !size_ok(j.height) { return .Some("width and height are multiples of 16 from 256 to 2048") }
+    } else {
+        if j.width == 0 || j.height == 0 || j.width > 16384 || j.height > 16384 {
+            return .Some("the picture size is not valid")
+        }
+    }
+    if j.steps < r.limits.min_steps || j.steps > r.limits.max_steps { return .Some("steps is ${r.limits.min_steps} to ${r.limits.max_steps} for recipe ${r.name}") }
+    for f in [j.base.clone(), j.text_encoder.clone(), j.vae.clone()] { if !name_ok(f) { return .Some("a model is the name of a model file") } }
+    if j.cache < 0.0 || j.cache > 3.0 { return .Some("cache is 0 to 3") }
+    if j.cfg < 0.0 || j.cfg > 30.0 { return .Some("cfg is 0 to 30") }
+    if !sampler_known(j.sampler) { return .Some("unknown sampler \"${j.sampler}\"; sampler is one of ${names_list(sampler_names())}") }
+    if !scheduler_known(j.scheduler) { return .Some("unknown scheduler \"${j.scheduler}\"; scheduler is one of ${names_list(scheduler_names())}") }
+    if has_break(j.prompt) || has_break(j.negative) {
+        return .Some("the word BREAK in capitals is not allowed in a prompt or negative; the engine would give it a negative weight")
+    }
+    if j.cfg <= 1.0 && !j.negative.trim().is_empty() { return .Some("negative needs cfg above 1") }
+    if !(j.priority == "interactive" || j.priority == "normal" || j.priority == "batch") {
+        return .Some("priority is interactive, normal or batch")
+    }
+    if parse_span(j.warm) is .None { return .Some("warm is a time such as 90s or 15m, at most 2h") }
+    if j.takes < 1 || j.takes > 16 { return .Some("takes is 1 to 16") }
+    if !j.id.is_empty() && !id_ok(j.id) { return .Some("id is 1 to 64 letters, digits, - and _") }
+    if !j.id.is_empty() && j.takes > 1 { return .Some("id goes with one take") }
+    for l in j.loras { if !lora_name_ok(l.file) { return .Some("a LoRA is the name of a .safetensors file in the loras folder") } }
+    .None
+}
+
+/// Fills what the caller left out from the recipe, then checks the job.
+pub fn finish_job(dir: str, job: Job, set: JobSet, fallback_seed: u64) -> Result<Job, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, Engine } {
+    let r: Recipe = match load_recipe(dir, job.recipe) {
+        .Err(why) => return .Err(why),
+        .Ok(r) => r,
+    }
+    let out = job.clone()
+    if !out.image.is_empty() { out.image = path_absolute(out.image.clone()) }
+    if !out.mask.is_empty() { out.mask = path_absolute(out.mask.clone()) }
+    if !out.edit.is_empty() { out.edit = path_absolute(out.edit.clone()) }
+    if !out.image.is_empty() && !out.edit.is_empty() { return .Err("--edit and --image cannot be used together") }
+    if !out.mask.is_empty() && out.image.is_empty() { return .Err("--mask needs --image") }
+    if set.strength && out.image.is_empty() { return .Err("--strength needs --image") }
+    if !out.mask.is_empty() && (set.width || set.height) { return .Err("--mask keeps the size of the picture, so --width and --height cannot be used with it") }
+    if !out.mask.is_empty() && set.upscale && out.upscale { return .Err("--mask keeps the size of the picture, so --upscale cannot be used with it") }
+    if (!out.image.is_empty() || !out.edit.is_empty()) && set.width != set.height {
+        return .Err("with a picture, give both --width and --height or neither")
+    }
+    if !out.edit.is_empty() && r.family != "flux2_klein" {
+        return .Err("recipe ${r.name} cannot edit; recipes that can edit: flux2-klein-4b")
+    }
+    if out.strength <= 0.0 || out.strength > 1.0 { return .Err("strength is above 0, at most 1") }
+    let image_w: u64 = 0
+    let image_h: u64 = 0
+    if !out.image.is_empty() {
+        let packed = Engine.image_size(out.image.clone())
+        if packed == 0 { return .Err("the image is not a readable PNG or JPEG file") }
+        image_w = packed >> 32
+        image_h = packed & 0xffff_ffff
+    }
+    let edit_w: u64 = 0
+    let edit_h: u64 = 0
+    if !out.edit.is_empty() {
+        let packed = Engine.image_size(out.edit.clone())
+        if packed == 0 { return .Err("the edit picture is not a readable PNG or JPEG file") }
+        edit_w = packed >> 32
+        edit_h = packed & 0xffff_ffff
+    }
+    if !out.mask.is_empty() {
+        let packed = Engine.image_size(out.mask.clone())
+        if packed == 0 { return .Err("the mask is not a readable PNG or JPEG file") }
+        let mw = packed >> 32
+        let mh = packed & 0xffff_ffff
+        if mw != image_w || mh != image_h { return .Err("the mask is not the same size as the image") }
+    }
+    if !set.base { out.base = r.files.base.file.clone() }
+    if !set.text_encoder { out.text_encoder = r.files.text_encoder.file.clone() }
+    if !set.vae { out.vae = r.files.vae.file.clone() }
+    if !set.steps { out.steps = r.defaults.steps }
+    if !set.cfg { out.cfg = r.defaults.cfg }
+    if !set.cache { out.cache = r.defaults.cache }
+    if !set.sampler { out.sampler = effective_sampler(r) }
+    if !set.scheduler { out.scheduler = effective_scheduler(r) }
+    if !out.mask.is_empty() {
+        out.width = image_w
+        out.height = image_h
+        if !set.upscale { out.upscale = false }
+    } else if !out.image.is_empty() || !out.edit.is_empty() {
+        if !(set.width && set.height) {
+            let iw = if !out.image.is_empty() { image_w } else { edit_w }
+            let ih = if !out.image.is_empty() { image_h } else { edit_h }
+            let got = fit_image_size(iw, ih, r.defaults.width, r.defaults.height)
+            out.width = got.0
+            out.height = got.1
+        }
+        if !set.upscale { out.upscale = r.defaults.upscale }
+    } else {
+        if !set.width { out.width = r.defaults.width }
+        if !set.height { out.height = r.defaults.height }
+        if !set.upscale { out.upscale = r.defaults.upscale }
+    }
+    let resolved = resolve_job(out, fallback_seed)
+    if wrong_with(r, resolved) is .Some(why) { return .Err(why) }
+    .Ok(resolved)
+}
+
+priv fn env_setting(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.is_empty() { fallback.clone() } else { v }
+}
+
+/// How kiln does it, from the environment only: LoRA mode and the VRAM limit are experiments.
+pub fn tune_now() -> Result<Tune, str> needs { std.sys.Env } {
+    let mode = env_setting("KILN_LORA_MODE", "merge")
+    if !(mode == "merge" || mode == "joined" || mode == "forward") { return .Err("KILN_LORA_MODE is merge, joined or forward") }
+    let fallback = if mode == "merge" { MERGE_VRAM } else { "0" }
+    let vram = env_setting("KILN_MAX_VRAM", fallback)
+    let gib = decimal(vram) ?? -1.0
+    if gib != 0.0 && !(gib >= 4.0 && gib <= 64.0) { return .Err("KILN_MAX_VRAM is 0, or 4 GiB and more") }
+    .Ok(Tune { lora_mode: mode, vram, decode_tile: 0, upscale_tile: 0 })
+}
+
+/// The model files a job reads, and the places they were found.
+pub fn resolve_paths(p: Places, r: Recipe, j: Job) -> Result<ModelPaths, str> needs { std.sys.Fs, std.sys.Env } {
+    let base = match find_file(p.dir, r.files.base.folder, j.base.clone()) {
+        .Some(x) => x,
+        .None => return .Err("there is no base file ${j.base} for recipe ${r.name}; run kiln setup ${r.name}"),
+    }
+    let text_encoder = match find_file(p.dir, r.files.text_encoder.folder, j.text_encoder.clone()) {
+        .Some(x) => x,
+        .None => return .Err("there is no text encoder file ${j.text_encoder} for recipe ${r.name}; run kiln setup ${r.name}"),
+    }
+    let vae = match find_file(p.dir, r.files.vae.folder, j.vae.clone()) {
+        .Some(x) => x,
+        .None => return .Err("there is no VAE file ${j.vae} for recipe ${r.name}; run kiln setup ${r.name}"),
+    }
+    let tokenizer = ""
+    match r.files.tokenizer.clone() {
+        .Some(tok) => match find_model(p.dir, tok) {
+            .Some(x) => tokenizer = x,
+            .None => {
+                let old = "${p.engine}/tokenizer.json"
+                if std.sys.Fs.exists(old) ?? false {
+                    tokenizer = old
+                } else {
+                    return .Err("there is no tokenizer file ${tok.file} for recipe ${r.name}; run kiln setup ${r.name}")
+                }
+            },
+        },
+        .None => {},
+    }
+    let upscaler = ""
+    if j.upscale {
+        match find_model(p.dir, r.files.upscaler) {
+            .Some(x) => upscaler = x,
+            .None => {
+                let old = "${p.engine}/${r.files.upscaler.file}"
+                if std.sys.Fs.exists(old) ?? false {
+                    upscaler = old
+                } else {
+                    return .Err("there is no upscaler file ${r.files.upscaler.file} for recipe ${r.name}; run kiln setup ${r.name}")
+                }
+            },
+        }
+    }
+    let loras: Vec<str> = []
+    for l in j.loras {
+        match find_file(p.dir, "loras", l.file.clone()) {
+            .Some(x) => loras.push(x),
+            .None => return .Err("there is no LoRA ${l.file} in the loras folder of the models"),
+        }
+    }
+    .Ok(ModelPaths { base, text_encoder, vae, tokenizer, upscaler, loras })
+}
+
+/// The loaded models that a job needs; another value means the old ones must be unloaded first.
+pub fn model_key(r: Recipe, paths: ModelPaths) -> str {
+    "${r.name}|${r.family}|${paths.base}|${paths.text_encoder}|${paths.vae}|${paths.tokenizer}"
+}
+
+/// The model files a job reads, as (role, path).
+pub fn files_of(j: Job, paths: ModelPaths) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [
+        ("base", paths.base.clone()), ("textEncoder", paths.text_encoder.clone()), ("vae", paths.vae.clone()),
+    ]
+    if !paths.tokenizer.is_empty() { out.push(("tokenizer", paths.tokenizer.clone())) }
+    if j.upscale && !paths.upscaler.is_empty() { out.push(("upscaler", paths.upscaler.clone())) }
+    for p in paths.loras { out.push(("lora", p.clone())) }
+    out
+}
+
+/// The list of numbers after `mark` in JSON that kiln wrote itself; empty when there is none.
+priv fn list_after(text: str, mark: str) -> str {
+    let after = (text.split_once("$mark[") ?? std.text.Pair { before: "", after: "]" }).after
+    "[${(after.split_once("]") ?? std.text.Pair { before: "", after: "" }).before}]"
+}
+
+/// Where the time of a picture went, in seconds, as JSON. Numbers and fixed words only: it is made to be counted.
+/// `stepSeconds` has one number for each step, and `stepCached` a 1 where the cache gave that step.
+pub fn time_of(s: Start, ran: str, loras: u64, joined: u64) -> str {
+    "{\"waiting\":${s.waiting},\"loading\":${number_after(ran, "\"load\":")},\"joining\":${s.joining},\"text\":${number_after(ran, "\"encode\":")},\"drawing\":${number_after(ran, "\"draw\":")},\"decoding\":${number_after(ran, "\"decode\":")},\"upscaling\":${number_after(ran, "\"upscale\":")},\"saving\":${number_after(ran, "\"save\":")},\"warm\":${s.why.is_empty()},\"coldBecause\":\"${s.why}\",\"loras\":$loras,\"joined\":$joined,\"freeVramMiB\":${s.free_vram_mib},\"freeRamMiB\":${s.free_ram_mib},\"cpuPressure\":${s.cpu_pressure},\"stepSeconds\":${list_after(ran, "\"stepSeconds\":")},\"stepCached\":${list_after(ran, "\"stepCached\":")}}"
+}
+
+/// CFG for each step: the job's value in the first half, then 1.
+priv fn guidance(j: Job) -> str {
+    let each: Vec<str> = []
+    for n in 0..j.steps { each.push(if j.cfg <= 1.0 || n < j.steps / 2 { "${j.cfg}" } else { "1.0" }) }
+    std.text.join(each, ", ")
+}
+
+/// Every setting and number behind a picture, as JSON. The caller has the prompt, so it stays out.
+/// `files` and `ran` are JSON already.
+/// Names of files stand before `loraMode`: `kiln feedback` sends only what follows it.
+pub fn facts_of(r: Recipe, j: Job, tune: Tune, engine: str, files: str, ran: str, seconds: f64, cold: bool, ready: Ready, time: str) -> str {
+    let stronger: Vec<str> = []
+    for f in ready.stronger { stronger.push(std.json.encode(f)) }
+    let scale: u64 = if j.upscale { 2 } else { 1 }
+    "{\"kiln\":\"$VERSION\",\"engine\":${std.json.encode(engine)},\"files\":$files,\"strongerThanApart\":[${std.text.join(stronger, ",")}],\"loraMode\":\"${tune.lora_mode}\",\"lorasJoined\":${ready.joined},\"mergeFailed\":${ready.merge_failed},\"seed\":${j.seed},\"width\":${j.width},\"height\":${j.height},\"outputWidth\":${j.width * scale},\"outputHeight\":${j.height * scale},\"steps\":${j.steps},\"cfg\":[${guidance(j)}],\"sampler\":${std.json.encode(j.sampler)},\"scheduler\":${std.json.encode(j.scheduler)},\"shift\":${effective_shift(r)},\"cache\":{\"mode\":\"easycache\",\"threshold\":${j.cache},\"start\":0.15,\"end\":0.95},\"attention\":\"int8\",\"decodeTile\":${tune.decode_tile},\"upscaleTile\":${tune.upscale_tile},\"maxVramGiB\":${tune.vram},\"cold\":$cold,\"totalSeconds\":$seconds,\"time\":$time,\"ran\":$ran}"
+}
+
+pub fn picture_path(p: Places, j: Job) -> str { "${p.out}/${j.id}.png" }
+
+/// Loads everything a picture needs, and encodes the empty negative prompt where there is one, by drawing one small picture.
+pub fn warm_up_script(dir: str, p: Places, name: str) -> Result<(str, str), str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, Engine } {
+    let recipe = match load_recipe(dir, name) {
+        .Ok(r) => r,
+        .Err(why) => return .Err(why),
+    }
+    let raw = default_job()
+    raw.recipe = name.clone()
+    raw.prompt = "warm"
+    raw.width = 256
+    raw.height = 256
+    raw.steps = recipe.limits.min_steps
+    raw.upscale = true
+    let job = match finish_job(dir, raw, JobSet { width: true, height: true, steps: true, upscale: true }, 1) {
+        .Ok(j) => j,
+        .Err(why) => return .Err(why),
+    }
+    let paths = match resolve_paths(p, recipe, job) {
+        .Ok(x) => x,
+        .Err(why) => return .Err(why),
+    }
+    let tune = Tune { lora_mode: "forward", vram: "0", decode_tile: 0, upscale_tile: 0 }
+    let key = model_key(recipe, paths)
+    let script = match script_of(job, recipe, paths, tune) {
+        .Ok(s) => s,
+        .Err(why) => return .Err(why),
+    }
+    .Ok((script, key))
+}
+
+/// The prompts and the guided model. `size` is empty for a model whose text does not depend on it, so that prompts encoded once stay useful.
+priv fn guided_lines(j: Job, size: str, extra: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push("    positive = encode_prompt(text, ${std.json.encode(j.prompt)}$size)")
+    if j.cfg <= 1.0 {
+        out.push("    guided = predictor(model, positive$extra)")
+    } else {
+        out.push("    negative = encode_prompt(text, ${std.json.encode(j.negative)}$size)")
+        out.push("    guided = cfg(predictor(model, positive$extra), predictor(model, negative$extra), scale = 1.0, schedule = [${guidance(j)}])")
+    }
+    out
+}
+
+priv fn size_arg(wanted: bool, width: u64, height: u64) -> str { if wanted { ", width = $width, height = $height" } else { "" } }
+
+/// Files a drawing script may read: its model files and the pictures that the job names.
+pub fn named_of(j: Job, paths: ModelPaths, ready: Vec<(str, f64)>) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for f in files_of(j, paths) {
+        let p = path_absolute(f.1)
+        if !p.is_empty() && !out.contains(p.clone()) { out.push(p) }
+    }
+    for r in ready {
+        let p = path_absolute(r.0)
+        if !p.is_empty() && !out.contains(p.clone()) { out.push(p) }
+    }
+    for p in [j.image.clone(), j.mask.clone(), j.edit.clone()] {
+        let x = path_absolute(p)
+        if !x.is_empty() && !out.contains(x.clone()) { out.push(x) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// `ready` are the files that stand for the LoRAs of the job, if some of them were joined.
+pub fn script_of(j: Job, r: Recipe, paths: ModelPaths, tune: Tune, ready: Vec<(str, f64)> = []) -> Result<str, str> {
+    let .Some(fam) = family_of(r.family) else { return .Err("recipe ${r.name} has family \"${r.family}\", which kiln does not know") }
+    if !j.edit.is_empty() && r.family != "flux2_klein" {
+        return .Err("recipe ${r.name} cannot edit; recipes that can edit: flux2-klein-4b")
+    }
+    let files: Vec<str> = []
+    let strengths: Vec<str> = []
+    if ready.is_empty() {
+        for i in 0..j.loras.len() {
+            files.push(std.json.encode(paths.loras[i]))
+            strengths.push("${j.loras[i].strength}")
+        }
+    } else {
+        for x in ready {
+            files.push(std.json.encode(x.0))
+            strengths.push("${x.1}")
+        }
+    }
+    let model = if files.is_empty() { "base_model" } else {
+        "apply_loras(base_model, load_loras([${std.text.join(files, ", ")}]), weights = [${std.text.join(strengths, ", ")}], mode = \"${if tune.lora_mode == "merge" { "merge" } else { "forward" }}\")"
+    }
+    let upscaler_params = if fam.params_cpu { ", params_backend = \"cpu\"" } else { "" }
+    let last = if j.upscale { "upscale(load_upscaler(\"${paths.upscaler}\", tile_size = ${tune.upscale_tile}$upscaler_params), image)" } else { "image" }
+    let shift_s = number_text(effective_shift(r))
+    let cache_use = j.cache != 0.0
+    let cache_arg = if cache_use { ", cache = cache(mode = \"easycache\", reuse_threshold = ${j.cache}, start_percent = 0.15, end_percent = 0.95)" } else { "" }
+    let tile_arg = if tune.decode_tile == 0 { "" } else { ", tiling = tiling(tile_size_w = ${tune.decode_tile}, tile_size_h = ${tune.decode_tile})" }
+    let has_mask = !j.mask.is_empty()
+    let has_image = !j.image.is_empty()
+    let has_edit = !j.edit.is_empty()
+    let fit_canvas_fn = r#"fn fit_canvas(input, width, height, mode) {
+    shape = tensor::shape(input)
+    crop_width = math::min(shape[1], math::floor(shape[2] * width / height))
+    crop_height = math::min(shape[2], math::floor(shape[1] * height / width))
+    start = [math::floor((shape[1] - crop_width) / 2), math::floor((shape[2] - crop_height) / 2)]
+    cropped = tensor::crop(input, axes = [1, 2], start = start, size = [crop_width, crop_height])
+    return tensor::interpolate(cropped, size = [width, height], axes = [1, 2], mode = mode)
+}"#
+    let slice_fn = r#"fn slice_sigmas_by_strength(sigmas, strength) {
+    steps = tensor::numel(sigmas) - 1
+    retained = math::min(math::floor(steps * strength) + 1, steps)
+    return sigmas[steps - retained:]
+}"#
+    let latent_mask_fn = r#"fn latent_mask(mask, like) {
+    shape = tensor::shape(like)
+    w = shape[0]
+    h = shape[1]
+    batch = shape[3]
+    resized = tensor::interpolate(image::to_f32(mask), size = [w, h], mode = "nearest")
+    return tensor::broadcast_to(resized, [w, h, 1, batch])
+}"#
+    let grow_mask_fn = r#"fn grow_mask(mask) {
+    return tensor::max_pool2d(mask, kernel = [9, 9], axes = [1, 2], padding_before = [4, 4], padding_after = [4, 4], pad_value = 0)
+}"#
+    let paste_fn = r#"fn paste_region(canvas, patch, mask, origin, extent) {
+    background = tensor::crop(canvas, axes = [1, 2], start = origin, size = extent)
+    foreground = tensor::interpolate(patch, size = extent, axes = [1, 2], mode = "bilinear")
+    region_mask = tensor::crop(mask, axes = [1, 2], start = origin, size = extent)
+    white = tensor::affine(tensor::cast(region_mask, "f32"), scale = 0.00392156862745098)
+    # The blur is 0.5 on a straight edge, so twice the blur less one rises from 0 there.
+    soft = tensor::gaussian_blur(white, sigma = 4, radius = 12, axes = [1, 2])
+    weight = tensor::mul(white, tensor::clamp(tensor::affine(soft, scale = 2, offset = -1), min = 0, max = 1))
+    blended = tensor::lerp(background, foreground, weight)
+    y = origin[1]
+    rows = tensor::crop(canvas, axes = [2], start = [y], size = [extent[1]])
+    band = tensor::replace_slice(rows, blended, axis = 1, start = origin[0])
+    return tensor::replace_slice(canvas, band, axis = 2, start = y)
+}"#
+    let edit_helpers = r#"fn sqrt_step(estimate, index, value) {
+    return (estimate + value / estimate) / 2
+}
+
+fn positive_sqrt(value) {
+    return fold(tensor::to_list(tensor::arange(0, 32)), value + 1.0, process = sqrt_step, value = value)
+}
+
+fn fit_reference_area(input, area, factor, mode) {
+    shape = tensor::shape(input)
+    width = positive_sqrt(area * shape[0] / shape[1])
+    rounded = [math::round(width / factor) * factor, math::round(width * shape[1] / shape[0] / factor) * factor]
+    size = tensor::maximum(tensor::vector(rounded, dtype = "i64"), tensor::full([2], factor, dtype = "i64"))
+    return tensor::interpolate(input, size = size, mode = mode)
+}
+
+fn load_reference(path) {
+    return image::to_f32(image::load(path), channels = 3)
+}
+
+fn prepare_reference(original, width, height) {
+    return fit_reference_area(original, math::min(1048576, width * height), 16, mode = "bilinear")
+}
+
+fn encode_reference(pixels, vae, rng) {
+    return vae_to_dit_latents(vae, vae_encode(vae, pixels, rng = rng))
+}"#
+    let lines: Vec<str> = []
+    let draw_w = r.defaults.width
+    let draw_h = r.defaults.height
+    if has_mask {
+        lines.push(latent_mask_fn)
+        lines.push(slice_fn)
+        lines.push(grow_mask_fn)
+        lines.push(paste_fn)
+        let refine: Vec<str> = []
+        refine.push("fn refine_region(canvas, region, model, text, vae) {")
+        refine.push("    origin = region.box[:2]")
+        refine.push("    extent = region.box[2:4]")
+        refine.push("    crop = tensor::crop(canvas, axes = [1, 2], start = origin, size = extent)")
+        refine.push("    mask_crop = tensor::crop(region.mask, axes = [1, 2], start = origin, size = extent)")
+        refine.push("    pixels = image::to_f32(tensor::interpolate(crop, size = [$draw_w, $draw_h], axes = [1, 2], mode = \"bilinear\"), channels = 3)")
+        refine.push("    mask_draw = tensor::interpolate(mask_crop, size = [$draw_w, $draw_h], axes = [1, 2], mode = \"nearest_exact\")")
+        refine.push("    grown_draw = grow_mask(mask_draw)")
+        refine.push("    feather_draw = tensor::gaussian_blur(grown_draw, sigma = 4, radius = 12, axes = [1, 2])")
+        refine.push("    encode_rng = make_rng(\"cuda\", seed = ${j.seed})")
+        refine.push("    base = vae_to_dit_latents(vae, vae_encode(vae, pixels, rng = encode_rng))")
+        refine.push("    denoise_mask = latent_mask(feather_draw, like = base)")
+        for line in guided_lines(j, size_arg(fam.params_cpu, draw_w, draw_h), "") { refine.push(line.clone()) }
+        refine.push("    full_sigmas = make_sigmas(guided, latent = base, steps = ${j.steps}, scheduler = \"${j.scheduler}\", flow_shift = $shift_s)")
+        refine.push("    sigmas = slice_sigmas_by_strength(full_sigmas, ${j.strength})")
+        refine.push("    rng = make_rng(\"cuda\", seed = ${j.seed})")
+        refine.push("    start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])")
+        refine.push("    latent = sample(start, sigmas, predict = guided, method = \"${j.sampler}\", rng = rng, base = base, denoise_mask = denoise_mask$cache_arg)")
+        refine.push("    patch = vae_decode(vae, dit_to_vae_latents(vae, latent)$tile_arg)")
+        refine.push("    return paste_region(canvas, patch, region.mask, origin, extent)")
+        refine.push("}")
+        for line in refine { lines.push(line.clone()) }
+    } else if has_image {
+        lines.push(fit_canvas_fn)
+        lines.push(slice_fn)
+    } else if has_edit {
+        lines.push(edit_helpers)
+    }
+    lines.push("fn main() {")
+    if fam.params_cpu {
+        lines.push("    base_model = load_dit(\"${paths.base}\", family = \"${r.family}\", params_backend = \"cpu\")")
+        lines.push("    model = $model")
+        lines.push("    text = load_text_encoder(\"${paths.text_encoder}\", family = \"${r.family}\", params_backend = \"cpu\")")
+        lines.push("    vae = load_vae(\"${paths.vae}\", family = \"${r.family}\", params_backend = \"cpu\")")
+    } else {
+        lines.push("    base_model = load_dit(\"${paths.base}\", family = \"${r.family}\", attn_type = \"int8\")")
+        lines.push("    model = $model")
+        if paths.tokenizer.is_empty() {
+            lines.push("    text = load_text_encoder(\"${paths.text_encoder}\", family = \"${r.family}\")")
+        } else {
+            lines.push("    text = load_text_encoder(\"${paths.text_encoder}\", family = \"${r.family}\", tokenizer = \"${paths.tokenizer}\")")
+        }
+        lines.push("    vae = load_vae(\"${paths.vae}\", family = \"${r.family}\")")
+    }
+    if has_mask {
+        lines.push("    image = image::load(${std.json.encode(j.image)}, channels = 3)")
+        lines.push("    mask = tensor::threshold(image::load(${std.json.encode(j.mask)}, channels = 1), threshold = 128, low = 0, high = 255)")
+        lines.push("    regions = regions::plan_mask_crops([mask], aspect = [$draw_w, $draw_h], padding = 32)")
+        lines.push("    result = fold(regions, image, process = refine_region, model = model, text = text, vae = vae)")
+        lines.push("    return {image = result}")
+        lines.push("}")
+    } else if has_edit {
+        lines.push("    encode_rng = make_rng(\"cuda\", seed = ${j.seed})")
+        lines.push("    references = map([${std.json.encode(j.edit)}], process = load_reference)")
+        lines.push("    reference_pixels = map(references, process = prepare_reference, width = ${j.width}, height = ${j.height})")
+        lines.push("    reference_latents = map(reference_pixels, process = encode_reference, vae = vae, rng = encode_rng)")
+        lines.push("    base = tensor::zeros(latent_shape(vae, width = ${j.width}, height = ${j.height}))")
+        for line in guided_lines(j, size_arg(fam.params_cpu, j.width, j.height), ", ref_latents = reference_latents, ref_index_mode = \"increase\"") { lines.push(line.clone()) }
+        lines.push("    sigmas = make_sigmas(guided, latent = base, steps = ${j.steps}, scheduler = \"${j.scheduler}\", flow_shift = $shift_s)")
+        lines.push("    rng = make_rng(\"cuda\", seed = ${j.seed})")
+        lines.push("    start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])")
+        lines.push("    latent = sample(start, sigmas, predict = guided, method = \"${j.sampler}\", rng = rng$cache_arg)")
+        lines.push("    image = vae_decode(vae, dit_to_vae_latents(vae, latent)$tile_arg)")
+        lines.push("    return {image = $last, sigmas = sigmas}")
+        lines.push("}")
+    } else {
+        if has_image {
+            lines.push("    source = fit_canvas(image::load(${std.json.encode(j.image)}, channels = 3), ${j.width}, ${j.height}, mode = \"bilinear\")")
+            lines.push("    encode_rng = make_rng(\"cuda\", seed = ${j.seed})")
+            lines.push("    base = vae_to_dit_latents(vae, vae_encode(vae, image::to_f32(source, channels = 3), rng = encode_rng))")
+        } else {
+            lines.push("    base = tensor::zeros(latent_shape(vae, width = ${j.width}, height = ${j.height}))")
+        }
+        for line in guided_lines(j, size_arg(fam.params_cpu, j.width, j.height), "") { lines.push(line.clone()) }
+        let sigmas = "make_sigmas(guided, latent = base, steps = ${j.steps}, scheduler = \"${j.scheduler}\", flow_shift = $shift_s)"
+        lines.push("    sigmas = ${if has_image { "slice_sigmas_by_strength($sigmas, ${j.strength})" } else { sigmas }}")
+        lines.push("    rng = make_rng(\"cuda\", seed = ${j.seed})")
+        lines.push("    start = add_noise(guided, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])")
+        lines.push("    latent = sample(start, sigmas, predict = guided, method = \"${j.sampler}\", rng = rng$cache_arg)")
+        lines.push("    image = vae_decode(vae, dit_to_vae_latents(vae, latent)$tile_arg)")
+        lines.push("    return {image = $last, sigmas = sigmas}")
+        lines.push("}")
+    }
+    .Ok(std.text.join(lines, "\n"))
+}

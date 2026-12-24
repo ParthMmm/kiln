@@ -1,0 +1,1545 @@
+diff --git a/src/core/cuda/convrot.cu b/src/core/cuda/convrot.cu
+index 777032b..6abc234 100644
+--- a/src/core/cuda/convrot.cu
++++ b/src/core/cuda/convrot.cu
+@@ -297,6 +297,108 @@ namespace SD_CUDA_NAMESPACE {
+                 op.indices ? static_cast<const int32_t*>(op.indices->data) : nullptr, op.indices ? op.modulation->nb[1] / sizeof(float) : 0);
+             return cuda_last_error();
+         }
++        // RMS_MOD keeps the raw row in shared memory so the rotation pass does not read global memory twice.
++        static __global__ void __launch_bounds__(1024) quantize_rms_mod_saved(const float* __restrict__ src,
++                                                                              int8_t* __restrict__ dst,
++                                                                              float* __restrict__ scales,
++                                                                              int64_t k,
++                                                                              int64_t rows,
++                                                                              int64_t src_stride,
++                                                                              const float* __restrict__ modulation,
++                                                                              float eps,
++                                                                              const float* __restrict__ rms_weight,
++                                                                              const float* __restrict__ rms_shift) {
++            constexpr int group_size       = 256;
++            constexpr float rotation_scale = 1.0f / 16.0f;
++            const int64_t row              = blockIdx.x;
++            const int tid                  = threadIdx.x;
++            if (row >= rows)
++                return;
++            extern __shared__ float values[];
++            __shared__ float sums[32];
++            __shared__ float maxima[32];
++            const float* src_row = src + row * src_stride;
++            int8_t* dst_row      = dst + row * k;
++            constexpr int reduction_threads = 1024;
++            for (int virtual_tid = tid; virtual_tid < reduction_threads; virtual_tid += blockDim.x) {
++                float partial = 0.0f;
++                for (int64_t i = virtual_tid; i < k; i += 1024) {
++                    const float value = src_row[i];
++                    values[i]         = value;
++                    partial += value * value;
++                }
++                partial = warp_reduce_sum(partial);
++                if (tid % 32 == 0)
++                    sums[virtual_tid / 32] = partial;
++            }
++            __syncthreads();
++            const int lane  = tid % 32;
++            const float sum = warp_reduce_sum(lane < reduction_threads / 32 ? sums[lane] : 0.f);
++            const float rms_scale = rsqrtf(sum / k + eps);
++            for (int64_t group = tid / 32; group < k / group_size; group += blockDim.x / 32) {
++                float v[8];
++#pragma unroll
++                for (int j = 0; j < 8; ++j) {
++                    const int64_t i = group * group_size + j * 32 + lane;
++                    float value     = __fmul_rn(values[i], rms_scale);
++                    value           = __fmul_rn(value, rms_weight[i]);
++                    value           = __fadd_rn(value, __fmul_rn(value, modulation[i]));
++                    if (rms_shift)
++                        value = __fadd_rn(value, rms_shift[i]);
++                    v[j] = value * rotation_scale;
++                }
++                rotate_h256(v, lane);
++#pragma unroll
++                for (int j = 0; j < 8; ++j)
++                    values[group * group_size + j * 32 + lane] = v[j];
++            }
++            __syncthreads();
++            float local_max = 0.0f;
++            for (int64_t i = tid; i < k; i += blockDim.x)
++                local_max = fmaxf(local_max, fabsf(values[i]));
++            local_max = warp_reduce_max<32>(local_max);
++            const int warp = tid >> 5;
++            if (lane == 0)
++                maxima[warp] = local_max;
++            __syncthreads();
++            if (warp == 0) {
++                local_max = lane < blockDim.x / 32 ? maxima[lane] : 0.0f;
++                local_max = warp_reduce_max<32>(local_max);
++                if (lane == 0) {
++                    maxima[0] = local_max / 127.0f;
++                    if (scales != nullptr)
++                        scales[row] = maxima[0];
++                    else
++                        *((float*)(dst_row + k)) = maxima[0];
++                }
++            }
++            __syncthreads();
++            const float row_scale = maxima[0];
++            const float inv_scale = row_scale == 0.0f ? 0.0f : 1.0f / row_scale;
++            for (int64_t i = tid; i < k; i += blockDim.x) {
++                int value  = row_scale == 0.0f ? 0 : __float2int_rn(values[i] * inv_scale);
++                value      = max(-127, min(127, value));
++                dst_row[i] = (int8_t)value;
++            }
++        }
++        static CUDAError launch_rms_mod(Plan& p, const Operation& op, int8_t* output, CUDAStream stream) {
++            if (!p.configured) {
++                auto status = cuda_set_shared_memory(quantize_rms_mod_saved, int(p.device.shared_memory - 256));
++                if (status != cuda_success)
++                    return status;
++                p.configured = true;
++            }
++            const int threads    = op.k <= 1024 ? 128 : op.k <= 6144 ? 256 : op.k <= 8192 ? 512 : 1024;
++            const int64_t padded = (op.rows + 3) / 4 * 4;
++            const auto* src      = static_cast<const float*>(op.input->data);
++            const auto* mod      = static_cast<const float*>(op.modulation->data);
++            const auto* weight   = static_cast<const float*>(op.weight->data);
++            const auto* shift    = op.shift ? static_cast<const float*>(op.shift->data) : nullptr;
++            quantize_rms_mod_saved<<<unsigned(op.rows), threads, size_t(op.k) * sizeof(float), stream>>>(
++                src, output, reinterpret_cast<float*>(output + op.k * padded), op.k, op.rows, op.stride, mod, op.eps, weight, shift);
++            return cuda_last_error();
++        }
++
+         template <bool Swiglu = false, bool Normalize = false, bool Scaled = false, bool Sigmoid = false, bool RMS = false, bool Modulate = false, bool Situ = false, bool Gelu = false, bool RMSVec = false>
+         static CUDAError launch(Plan& p, const Operation& op, int8_t* output, CUDAStream stream) {
+             if constexpr (Swiglu || RMS || (Modulate && !Normalize) || Gelu) {
+@@ -332,7 +434,8 @@ namespace SD_CUDA_NAMESPACE {
+                     error = launch<false, true, false, false, false, true>(plan, op, output, stream);
+                     break;
+                 case RMS_MOD:
+-                    error = launch<false, false, false, false, true>(plan, op, output, stream);
++                    error = op.group == 256 && !op.indices ? launch_rms_mod(plan, op, output, stream)
++                                                             : launch<false, false, false, false, true>(plan, op, output, stream);
+                     break;
+                 case RMS_MOD_VEC:
+                     error = launch<false, false, false, false, true, false, false, false, true>(plan, op, output, stream);
+diff --git a/src/core/cuda/i8_gated_residual.cu b/src/core/cuda/i8_gated_residual.cu
+index 7aca86b..19ab90e 100644
+--- a/src/core/cuda/i8_gated_residual.cu
++++ b/src/core/cuda/i8_gated_residual.cu
+@@ -378,7 +378,7 @@ namespace sd_i8_gated {
+             }
+         }
+         if (op.scale == 1.f &&
+-            op.rows >= 4096 && op.rows < 8192 && op.n == 3072 && (op.k == 3072 || op.k == 8192) &&
++            op.rows >= 3072 && op.rows < 8192 && op.n == 3072 && (op.k == 3072 || op.k == 8192) &&
+             configure<TileConfig<128, 128, 64, 3, 4>, false, false>(op, plan))
+             return true;
+         auto try_tile = [&](Tile tile) {
+diff --git a/src/core/cuda/i8_gemm.cu b/src/core/cuda/i8_gemm.cu
+index a06bb56..dfdc74c 100644
+--- a/src/core/cuda/i8_gemm.cu
++++ b/src/core/cuda/i8_gemm.cu
+@@ -429,6 +429,12 @@ namespace sd_i8_cutlass {
+         return true;
+     }
+     static bool configure(Plan& p) {
++        if (p.device.major == 12 && !p.packed_w4 && !p.split && p.rows >= 256 && p.rows < 8192 && p.k % 64 == 0) {
++            if (p.activation != SDI8GemmActivation::None && configure_kernel<GatedTypes<TileConfig<128, 128, 64, 3, 4>, false>>(p))
++                return true;
++            if (p.activation == SDI8GemmActivation::None && configure_kernel<DenseTypes<TileConfig<128, 128, 64, 3, 4>, false>>(p))
++                return true;
++        }
+         const auto tile = select_tile(p.rows, p.n, p.device.sms);
+         // Prefer column bands over Stream-K for wide expansions with enough
+         // independent work to keep the SMs busy without splitting K.
+diff --git a/src/core/cuda/sage_attention.cu b/src/core/cuda/sage_attention.cu
+index cafe35b..ab83714 100644
+--- a/src/core/cuda/sage_attention.cu
++++ b/src/core/cuda/sage_attention.cu
+@@ -50,6 +50,46 @@ namespace sd_cuda {
+         }
+     }
+ 
++    static bool sage_int8_attn(ggml_backend_dev_t device, const ggml_tensor* attn, void* user_data) {
++        SDSageAttentionParams params;
++        if (!sd_ggml_sage_attn_describe(attn, &params))
++            return false;
++        return sage_kernel(sage_mode(*static_cast<const SageDevice*>(user_data), params.mode)) == sage::Kernel::Int8;
++    }
++
++    static float rope_eps(const ggml_tensor* norm) {
++        float value;
++        std::memcpy(&value, norm->op_params, sizeof(value));
++        return value;
++    }
++
++    static bool sage_int8_fused_query_launch(cudaStream_t stream, ggml_tensor* const* nodes, int8_t* output, float* scales, int lq, int planes) {
++        const auto* x      = nodes[0]->src[0];
++        const auto* weight = nodes[1]->src[1];
++        const auto* pe     = nodes[2]->src[1];
++        const sage::FusedRopeInput a{static_cast<const float*>(x->data), static_cast<const float*>(weight->data),
++                                     static_cast<const float*>(pe->data), int64_t(x->nb[1] / 4), int64_t(x->nb[2] / 4),
++                                     int(x->ne[2]), int(pe->ne[2]), rope_eps(nodes[0])};
++        const int q_blocks = sage::pad_to(lq, 128) / 32;
++        sage::sage_fused_query_quantize<128><<<dim3(q_blocks, planes), 256, 0, stream>>>(a, output, scales, lq, q_blocks);
++        return cudaGetLastError() == cudaSuccess;
++    }
++
++    static bool sage_int8_fused_key_launch(cudaStream_t stream, ggml_tensor* const* nodes, int8_t* output, float* scales, float* mean, float* partial, int chunks, int lk, int planes) {
++        const auto* x      = nodes[0]->src[0];
++        const auto* weight = nodes[1]->src[1];
++        const auto* pe     = nodes[2]->src[1];
++        const sage::FusedRopeInput a{static_cast<const float*>(x->data), static_cast<const float*>(weight->data),
++                                     static_cast<const float*>(pe->data), int64_t(x->nb[1] / 4), int64_t(x->nb[2] / 4),
++                                     lk, int(pe->ne[2]), rope_eps(nodes[0])};
++        const int padded   = sage::pad_to(lk, 64);
++        const int k_blocks = padded / 64;
++        sage::sage_fused_key_sums<128><<<dim3(chunks, planes), 32, 0, stream>>>(a, partial, chunks);
++        sage::sage_fused_key_mean<128><<<planes, 128, 0, stream>>>(partial, mean, chunks, lk);
++        sage::sage_fused_key_quantize<128><<<dim3(k_blocks, planes), 256, 0, stream>>>(a, mean, output, scales, lk);
++        return cudaGetLastError() == cudaSuccess;
++    }
++
+     static sage::Input sage_input(const ggml_tensor* t) {
+         sage::Input input;
+         input.data  = t->data;
+@@ -126,6 +166,10 @@ namespace sd_cuda {
+         if (attn->ne[0] != 128 || attn->ne[3] != 1 || !sd_ggml_sage_attn_describe(attn, &params))
+             return false;
+         const auto kernel = sage_kernel(sage_mode(*static_cast<const SageDevice*>(user_data), params.mode));
++        if (kernel == sage::Kernel::Int8) {
++            return sage_supports(device, attn, user_data) && attn->src[0] && attn->src[1] &&
++                   attn->src[0]->ne[2] == attn->src[1]->ne[2] && attn->src[0]->ne[1] == attn->src[1]->ne[1];
++        }
+         return (kernel == sage::Kernel::Fp8 || kernel == sage::Kernel::Fp8PlusPlus) && sage_supports(device, attn, user_data);
+     }
+ 
+@@ -142,8 +186,9 @@ namespace sd_cuda {
+             const auto* attn = ggml_graph_node(graph, i);
+             if (attn->op != GGML_OP_CUSTOM || !sage_query_supported(device, attn, user_data))
+                 continue;
+-            int before        = i;
+-            bool vector_query = false;
++            int before               = i;
++            bool vector_query        = false;
++            const bool int8_attn     = sage_int8_attn(device, attn, user_data);
+             for (int input = 0; input < 2; ++input) {
+                 for (int j = before - 1; j >= 3 && j >= i - 48; --j) {
+                     if (ggml_graph_node(graph, j) != attn->src[input])
+@@ -157,7 +202,7 @@ namespace sd_cuda {
+                         !rope_interleaved(ggml_graph_node(graph, j - 1)))
+                         vector_query = ggml_ext_graph_delay(graph, j - 4, 2, j - 1);
+                     if (sage_query_chain(graph, j - 3, attn->src[input]) &&
+-                        (input == 0 || ggml_graph_node(graph, j - 1)->src[1]->ne[2] == 48)) {
++                        (input == 0 || int8_attn || ggml_graph_node(graph, j - 1)->src[1]->ne[2] == 48)) {
+                         if (j + 1 == before || ggml_ext_graph_delay(graph, j - 3, 4, before))
+                             before -= 4;
+                     }
+@@ -187,7 +232,8 @@ namespace sd_cuda {
+             if (both->op == GGML_OP_CUSTOM && sage_query_supported(device, both, user_data)) {
+                 const int query = nodes[3] == both->src[0] ? first : first + 4;
+                 const int key   = query == first ? first + 4 : first;
+-                if (sage_query_chain(g, key, both->src[1]) && ggml_graph_node(g, key + 2)->src[1]->ne[2] == 48 &&
++                if (sage_query_chain(g, key, both->src[1]) &&
++                    (sage_int8_attn(device, both, user_data) || ggml_graph_node(g, key + 2)->src[1]->ne[2] == 48) &&
+                     sage_query_chain(g, query, both->src[0]) && !eliminated(both->src[2], 8) &&
+                     !eliminated(nodes[4]->src[0], 4) && !eliminated(nodes[5]->src[1], 4) && !eliminated(nodes[6]->src[1], 4))
+                     return 9;
+@@ -227,14 +273,28 @@ namespace sd_cuda {
+             const sage::Workspace work(problem, kernel);
+             const sage::Buffers buffers(data, work);
+             const bool vector_query = count == 9 && nodes[3] == nodes[8]->src[0];
+-            if (sage_query_rope_launch(stream, nodes + (vector_query ? 0 : count - 5), buffers.q, buffers.q_scale, vector_query) != cudaSuccess)
+-                return GGML_STATUS_FAILED;
+-            problem.query_quantized = true;
+-            if (count == 9) {
+-                if (sage_key_rope_launch(stream, nodes + (vector_query ? 4 : 0), buffers.k, buffers.k_scale, buffers.k_mean,
+-                                         reinterpret_cast<float*>(data + work.stats), sage::Workspace::stat_chunks(problem)) != cudaSuccess)
++            if (kernel == sage::Kernel::Int8) {
++                if (!sage_int8_fused_query_launch(stream, nodes + (vector_query ? 0 : count - 5), buffers.q, buffers.q_scale,
++                                                  problem.lq, problem.hq * problem.batch))
+                     return GGML_STATUS_FAILED;
+-                problem.key_quantized = true;
++                problem.query_quantized = true;
++                if (count == 9) {
++                    if (!sage_int8_fused_key_launch(stream, nodes + (vector_query ? 4 : 0), buffers.k, buffers.k_scale, buffers.k_mean,
++                                                    reinterpret_cast<float*>(data + work.stats), sage::Workspace::stat_chunks(problem),
++                                                    problem.lk, problem.hk * problem.batch))
++                        return GGML_STATUS_FAILED;
++                    problem.key_quantized = true;
++                }
++            } else {
++                if (sage_query_rope_launch(stream, nodes + (vector_query ? 0 : count - 5), buffers.q, buffers.q_scale, vector_query) != cudaSuccess)
++                    return GGML_STATUS_FAILED;
++                problem.query_quantized = true;
++                if (count == 9) {
++                    if (sage_key_rope_launch(stream, nodes + (vector_query ? 4 : 0), buffers.k, buffers.k_scale, buffers.k_mean,
++                                             reinterpret_cast<float*>(data + work.stats), sage::Workspace::stat_chunks(problem)) != cudaSuccess)
++                        return GGML_STATUS_FAILED;
++                    problem.key_quantized = true;
++                }
+             }
+         }
+         if (!sage::launch(stream, problem, kernel, rotate, data))
+diff --git a/src/core/cuda/sage_kernels.cuh b/src/core/cuda/sage_kernels.cuh
+index 5f95536..4959813 100644
+--- a/src/core/cuda/sage_kernels.cuh
++++ b/src/core/cuda/sage_kernels.cuh
+@@ -235,6 +235,199 @@ namespace sd_cuda::sage {
+             x[j] *= norm;
+     }
+ 
++    // Raw Q/K before RMSNorm+RoPE, in the [D, heads, tokens] qkv view layout.
++    struct FusedRopeInput {
++        const float* x;
++        const float* weight;
++        const float* pe;
++        int64_t head_stride;
++        int64_t token_stride;
++        int tokens;
++        int rot_half;
++        float eps;
++    };
++
++    static __device__ __forceinline__ float sage_rope_warp_sum(float v) {
++#pragma unroll
++        for (int mask = 16; mask > 0; mask >>= 1)
++            v = __fadd_rn(v, cuda_shuffle_xor(v, mask, 32));
++        return v;
++    }
++
++    // One token through RMSNorm (affine) and non-interleaved RoPE, matching the unfused rope kernel.
++    template <int D>
++    static __device__ __forceinline__ void sage_rope_token(const FusedRopeInput& a, int head, int token, int lane, float* out) {
++        constexpr int REG = D / 32;
++        const float* x_row = a.x + int64_t(head) * a.head_stride + int64_t(token) * a.token_stride;
++        float v[REG], sums[8] = {};
++#pragma unroll
++        for (int j = 0; j < REG; ++j) {
++            v[j]    = x_row[j * 32 + lane];
++            sums[j] = sage_rope_warp_sum(__fmul_rn(v[j], v[j]));
++        }
++        const float sum = __fadd_rn(__fadd_rn(__fadd_rn(sums[0], sums[4]), __fadd_rn(sums[2], sums[6])),
++                                    __fadd_rn(__fadd_rn(sums[1], sums[5]), __fadd_rn(sums[3], sums[7])));
++        const float scale = rsqrtf(sum / float(D) + a.eps);
++#pragma unroll
++        for (int j = 0; j < REG; ++j) {
++            const int col     = j * 32 + lane;
++            const float value = __fmul_rn(__fmul_rn(scale, v[j]), a.weight[col]);
++            float rotated     = value;
++            if (col < 2 * a.rot_half) {
++                const int partner   = col < a.rot_half ? col + a.rot_half : col - a.rot_half;
++                const float other   = __fmul_rn(__fmul_rn(scale, x_row[partner]), a.weight[partner]);
++                const float* m      = a.pe + 4 * (int64_t(token) * a.rot_half + col % a.rot_half);
++                const float4 matrix = make_float4(m[0], m[1], m[2], m[3]);
++                rotated             = col < a.rot_half
++                                          ? __fsub_rn(__fmul_rn(value, matrix.x), __fmul_rn(other, matrix.z))
++                                          : __fadd_rn(__fmul_rn(other, matrix.z), __fmul_rn(value, matrix.x));
++            }
++            out[j] = rotated;
++        }
++    }
++
++    // Fused RMSNorm+RoPE -> per-thread INT8 query quantization (matches sage_quantize_query<D, true, false>).
++    template <int D>
++    static __global__ void __launch_bounds__(256) sage_fused_query_quantize(
++        const FusedRopeInput a, int8_t* out, float* scales, int64_t lq, int q_blocks) {
++        constexpr int REG = D / 32;
++        constexpr int VALUES = 4 * REG;
++        const int lane       = threadIdx.x % 32;
++        const int group      = threadIdx.x / 32;
++        const int block      = blockIdx.x;
++        const int plane      = blockIdx.y;
++        float values[VALUES];
++#pragma unroll
++        for (int r = 0; r < 4; ++r) {
++            const int token = block * 32 + r * 8 + group;
++            float v[REG]    = {};
++            if (token < lq)
++                sage_rope_token<D>(a, plane, token, lane, v);
++#pragma unroll
++            for (int s = 0; s < REG; ++s)
++                values[r * REG + s] = v[s];
++        }
++#pragma unroll
++        for (int r = 0; r < 4; ++r)
++            sage_hadamard<D>(values + r * REG, lane);
++        float amax = 0.0f;
++#pragma unroll
++        for (int i = 0; i < VALUES; ++i)
++            amax = fmaxf(amax, fabsf(values[i]));
++        const float scale = warp_reduce_max(amax) / 127.0f + 1e-7f;
++        if (lane == 0)
++            scales[(size_t(plane) * q_blocks + block) * 8 + group] = scale;
++        int8_t* out_plane = out + size_t(plane) * lq * D;
++#pragma unroll
++        for (int r = 0; r < 4; ++r) {
++            const int token = block * 32 + r * 8 + group;
++            if (token < lq) {
++#pragma unroll
++                for (int s = 0; s < REG; ++s) {
++                    const int channel = s * 32 + lane;
++                    const float value = values[r * REG + s] / scale;
++                    out_plane[size_t(token) * D + channel] = int8_t(__float2int_rz(value + copysignf(0.5f, value)));
++                }
++            }
++        }
++    }
++
++    // K mean over tokens, matching sage_kv_stats<D> row and chunk accumulation order.
++    template <int D>
++    static __global__ void sage_fused_key_sums(const FusedRopeInput a, float* partial, int chunks) {
++        const int per    = (a.tokens + chunks - 1) / chunks;
++        const int begin  = blockIdx.x * per;
++        const int end    = min(a.tokens, begin + per);
++        const int lane   = threadIdx.x;
++        const int plane  = blockIdx.y;
++        float sum0[D / 32] = {};
++        float sum1[D / 32] = {};
++        for (int row = 0; row < 2; ++row) {
++            for (int token = begin + row; token < end; token += 2) {
++                float v[D / 32];
++                sage_rope_token<D>(a, plane, token, lane, v);
++#pragma unroll
++                for (int j = 0; j < D / 32; ++j) {
++                    if (row == 0)
++                        sum0[j] += v[j];
++                    else
++                        sum1[j] += v[j];
++                }
++            }
++        }
++        float* dst = partial + (size_t(plane) * chunks + blockIdx.x) * D;
++#pragma unroll
++        for (int j = 0; j < D / 32; ++j)
++            dst[j * 32 + lane] = __fadd_rn(sum0[j], sum1[j]);
++    }
++
++    template <int D>
++    static __global__ void sage_fused_key_mean(const float* partial, float* mean, int chunks, int tokens) {
++        const int plane   = blockIdx.x;
++        const int channel = threadIdx.x;
++        float sum         = 0.0f;
++        for (int c = 0; c < chunks; ++c)
++            sum += partial[(size_t(plane) * chunks + c) * D + channel];
++        mean[size_t(plane) * D + channel] = sum / tokens;
++    }
++
++    // Fused RMSNorm+RoPE -> K smoothing + INT8 quantization (matches sage_quantize_key<D, true, false>).
++    template <int D>
++    static __global__ void __launch_bounds__(256) sage_fused_key_quantize(
++        const FusedRopeInput a, const float* mean, int8_t* out, float* scales, int64_t lk) {
++        constexpr int REG = D / 32;
++        constexpr int VALUES = 8 * REG;
++        const int lane       = threadIdx.x % 32;
++        const int warp       = threadIdx.x / 32;
++        const int group      = warp / 2;
++        const int block      = blockIdx.x;
++        const int plane      = blockIdx.y;
++        const int base_row   = (warp & 1) * 8;
++        float values[VALUES];
++        float peak = 0.0f;
++#pragma unroll
++        for (int r = 0; r < 8; ++r) {
++            const int row   = base_row + r;
++            const int token = block * 64 + row / 2 * 8 + group * 2 + row % 2;
++            float v[REG]    = {};
++            if (token < lk)
++                sage_rope_token<D>(a, plane, token, lane, v);
++#pragma unroll
++            for (int s = 0; s < REG; ++s) {
++                const int channel = s * 32 + lane;
++                values[r * REG + s] = token < lk ? v[s] - mean[size_t(plane) * D + channel] : 0.0f;
++            }
++        }
++#pragma unroll
++        for (int r = 0; r < 8; ++r)
++            sage_hadamard<D>(values + r * REG, lane);
++#pragma unroll
++        for (int i = 0; i < VALUES; ++i)
++            peak = fmaxf(peak, fabsf(values[i]));
++        peak = warp_reduce_max(peak);
++        __shared__ float maxima[8];
++        if (lane == 0)
++            maxima[warp] = peak;
++        __syncthreads();
++        const float scale = fmaxf(maxima[group * 2], maxima[group * 2 + 1]) / 127.0f + 1e-7f;
++        if (lane == 0 && warp % 2 == 0)
++            scales[(size_t(plane) * gridDim.x + block) * 4 + group] = scale;
++        int8_t* out_plane = out + size_t(plane) * lk * D;
++#pragma unroll
++        for (int r = 0; r < 8; ++r) {
++            const int row   = base_row + r;
++            const int token = block * 64 + row / 2 * 8 + group * 2 + row % 2;
++            if (token < lk) {
++#pragma unroll
++                for (int s = 0; s < REG; ++s) {
++                    const int channel = s * 32 + lane;
++                    const float value = values[r * REG + s] / scale;
++                    out_plane[size_t(token) * D + channel] = int8_t(__float2int_rz(value + copysignf(0.5f, value)));
++                }
++            }
++        }
++    }
++
+     enum class ValueQuant {
+         None,
+         Int8,
+diff --git a/src/core/rng_philox.hpp b/src/core/rng_philox.hpp
+index c31ee2d..f6d11f0 100644
+--- a/src/core/rng_philox.hpp
++++ b/src/core/rng_philox.hpp
+@@ -5,6 +5,7 @@
+ #include <cmath>
+ #include <vector>
+ 
++#include "core/parallel.h"
+ #include "core/rng.hpp"
+ 
+ // RNG imitiating torch cuda randn on CPU.
+@@ -46,7 +47,7 @@ private:
+         philox4_round(counter, key0, key1);
+     }
+ 
+-    float box_muller(float x, float y) {
++    float box_muller(float x, float y) const {
+         float u = x * two_pow32_inv + two_pow32_inv / 2;
+         float v = y * two_pow32_inv_2pi + two_pow32_inv_2pi / 2;
+ 
+@@ -71,24 +72,33 @@ public:
+         this->offset = 0;
+     }
+ 
+-    std::vector<float> randn(uint32_t n) override {
+-        Counter counter;
+-        counter[0].resize(n, this->offset);
+-        counter[1].resize(n);
+-        counter[2].resize(n);
+-        counter[3].resize(n);
+-
+-        for (uint32_t i = 0; i < n; i++) {
+-            counter[2][i] = i;
++    float sample(uint32_t offset, uint32_t index) const {
++        uint32_t c0 = offset, c1 = 0, c2 = index, c3 = 0;
++        uint32_t key0 = static_cast<uint32_t>(this->seed);
++        uint32_t key1 = static_cast<uint32_t>(this->seed >> 32);
++        for (int round = 0; round < 10; ++round) {
++            const uint64_t v1 = static_cast<uint64_t>(c0) * static_cast<uint64_t>(philox_m[0]);
++            const uint64_t v2 = static_cast<uint64_t>(c2) * static_cast<uint64_t>(philox_m[1]);
++            const uint32_t r0 = static_cast<uint32_t>(v2 >> 32) ^ c1 ^ key0;
++            const uint32_t r1 = static_cast<uint32_t>(v2);
++            const uint32_t r2 = static_cast<uint32_t>(v1 >> 32) ^ c3 ^ key1;
++            const uint32_t r3 = static_cast<uint32_t>(v1);
++            c0 = r0; c1 = r1; c2 = r2; c3 = r3;
++            if (round + 1 < 10) {
++                key0 += philox_w[0];
++                key1 += philox_w[1];
++            }
+         }
+-        this->offset += 1;
+-
+-        philox4_32(counter, static_cast<uint32_t>(this->seed), static_cast<uint32_t>(this->seed >> 32));
++        return box_muller((float)c0, (float)c1);
++    }
+ 
++    std::vector<float> randn(uint32_t n) override {
++        const uint32_t offset = this->offset++;
+         std::vector<float> result(n);
+-        for (uint32_t i = 0; i < n; ++i) {
+-            result[i] = box_muller((float)counter[0][i], (float)counter[1][i]);
+-        }
++        sd::parallel_for(0, int64_t(n), 4096, [&](int64_t begin, int64_t end) {
++            for (int64_t i = begin; i < end; ++i)
++                result[static_cast<size_t>(i)] = sample(offset, static_cast<uint32_t>(i));
++        });
+         return result;
+     }
+ };
+diff --git a/src/dgl/models/image_upscale.cpp b/src/dgl/models/image_upscale.cpp
+index 3a4a8a4..ceef738 100644
+--- a/src/dgl/models/image_upscale.cpp
++++ b/src/dgl/models/image_upscale.cpp
+@@ -4,6 +4,7 @@
+ #include "core/util.h"
+ #include "model/upscaler/esrgan.hpp"
+ #include "model/upscaler/mosr.hpp"
++#include "model/upscaler/span.hpp"
+ #include "model/upscaler/scale.hpp"
+ #include "model_manager.h"
+ #include "runtime/tiling.h"
+@@ -25,6 +26,9 @@ namespace sd::dgl::models {
+     }
+ 
+     GGMLRunner* ImageUpscaleModel::runner() const {
++        if (span_ != nullptr) {
++            return span_.get();
++        }
+         return mosr_ != nullptr ? static_cast<GGMLRunner*>(mosr_.get()) : esrgan_.get();
+     }
+ 
+@@ -32,6 +36,9 @@ namespace sd::dgl::models {
+         if (mosr_ != nullptr) {
+             return mosr_->config.scale;
+         }
++        if (span_ != nullptr) {
++            return span_->config.scale;
++        }
+         return esrgan_ != nullptr ? esrgan_->config.scale : 1;
+     }
+ 
+@@ -70,6 +77,9 @@ namespace sd::dgl::models {
+                 return nullptr;
+             }
+             model->mosr_->get_param_tensors(weights);
++        } else if (description.architecture == sd::upscaling::Architecture::SPAN) {
++            model->span_ = std::make_unique<SPANUpscaler>(backend, tensors, manager);
++            model->span_->get_param_tensors(weights);
+         } else {
+             model->esrgan_ = std::make_unique<ESRGAN>(backend, tensors, manager);
+             if (model->esrgan_->rrdb_net == nullptr) {
+@@ -91,7 +101,9 @@ namespace sd::dgl::models {
+             LOG_ERROR("register upscaler weights failed: '%s'", path.c_str());
+             return nullptr;
+         }
+-        model->runner()->set_conv2d_direct_enabled(conv_direct);
++        const bool span_direct = description.architecture == sd::upscaling::Architecture::SPAN &&
++                                 sd_backend_supports_conv_implicit_gemm(backend, false);
++        model->runner()->set_conv2d_direct_enabled(span_direct || conv_direct);
+         LOG_INFO("Upscaler architecture: %s, weight type: %s", model->runner()->get_desc().c_str(), ggml_type_name(weight_type));
+         return model;
+     }
+@@ -108,6 +120,9 @@ namespace sd::dgl::models {
+         const bool has_alpha = input.shape()[2] == 4;
+         auto rgb             = has_alpha ? sd::ops::slice(input, 2, 0, 3) : input;
+         const auto compute   = [&](const Tensor<float>& tensor) {
++            if (model.span_ != nullptr) {
++                return model.span_->compute(n_threads, tensor);
++            }
+             return model.mosr_ != nullptr ? model.mosr_->compute(n_threads, tensor) : model.esrgan_->compute(n_threads, tensor);
+         };
+         const int scale = model.scale();
+diff --git a/src/dgl/models/image_upscale.h b/src/dgl/models/image_upscale.h
+index 2fe9bc3..71ff75e 100644
+--- a/src/dgl/models/image_upscale.h
++++ b/src/dgl/models/image_upscale.h
+@@ -14,6 +14,7 @@ class SDBackendManager;
+ struct GGMLRunner;
+ struct ESRGAN;
+ struct MoSR;
++struct SPANUpscaler;
+ 
+ namespace sd::dgl::models {
+     class ImageUpscaleModel {
+@@ -29,6 +30,7 @@ namespace sd::dgl::models {
+         std::weak_ptr<ModelManager::ResourceHandle> manager_;
+         std::unique_ptr<ESRGAN> esrgan_;
+         std::unique_ptr<MoSR> mosr_;
++        std::unique_ptr<SPANUpscaler> span_;
+         std::vector<ggml_tensor*> weights_;
+         uint64_t source_file_ = 0;
+ 
+diff --git a/src/dgl/ops/preview.cpp b/src/dgl/ops/preview.cpp
+index 62321e3..30ca650 100644
+--- a/src/dgl/ops/preview.cpp
++++ b/src/dgl/ops/preview.cpp
+@@ -159,7 +159,7 @@ namespace sd::dgl::ops {
+                 return false;
+             const auto interval = run_.events.callbacks().interval;
+             if (interval > 0)
+-                return step.index % interval == 0;
++                return (step.index - 1) % interval == 0;
+             if (interval < 0)
+                 return step.index == -static_cast<int64_t>(interval);
+             return step.index == run_.total_steps && run_.events.sample_pass() == 1;
+diff --git a/src/model/adapter/lora.hpp b/src/model/adapter/lora.hpp
+index a9cd456..a518d8e 100644
+--- a/src/model/adapter/lora.hpp
++++ b/src/model/adapter/lora.hpp
+@@ -317,7 +317,8 @@ struct LoraModel : public GGMLRunner {
+ 
+             float scale_value = 1.0f;
+ 
+-            int64_t rank = lora_down->ne[ggml_n_dims(lora_down) - 1];
++            // A linear LoRA of rank 1 has ne[1] == 1, which ggml_n_dims does not count.
++            int64_t rank = lora_down->ne[std::max(ggml_n_dims(lora_down), 2) - 1];
+             scale_value  = metadata_alpha >= 0.f ? metadata_alpha / rank : 1.f;
+             iter         = lora_tensors.find(scale_name);
+             if (iter != lora_tensors.end()) {
+@@ -884,7 +885,8 @@ struct LoraModel : public GGMLRunner {
+             float scale_value = 1.0f;
+             std::string scale_tensor_name;
+ 
+-            int64_t rank = lora_down->ne[ggml_n_dims(lora_down) - 1];
++            // A linear LoRA of rank 1 has ne[1] == 1, which ggml_n_dims does not count.
++            int64_t rank = lora_down->ne[std::max(ggml_n_dims(lora_down), 2) - 1];
+             scale_value  = metadata_alpha >= 0.f ? metadata_alpha / rank : 1.f;
+             iter         = lora_tensors.find(scale_name);
+             if (iter != lora_tensors.end()) {
+diff --git a/src/model/upscaler/scale.cpp b/src/model/upscaler/scale.cpp
+index 9626d53..5604df3 100644
+--- a/src/model/upscaler/scale.cpp
++++ b/src/model/upscaler/scale.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include "model/upscaler/esrgan.hpp"
+ #include "model/upscaler/mosr.hpp"
++#include "model/upscaler/span.hpp"
+ #include "model_loader.h"
+ 
+ namespace sd::upscaling {
+@@ -10,6 +11,9 @@ namespace sd::upscaling {
+             const auto config = MoSRConfig::detect_from_weights(tensors);
+             return config.is_valid() ? Description{Architecture::MoSR, config.scale} : Description{};
+         }
++        if (const auto span = SPANConfig::detect_from_weights(tensors); span.is_valid()) {
++            return {Architecture::SPAN, span.scale};
++        }
+         const auto first = tensors.find("conv_first.weight");
+         const auto last  = tensors.find("conv_last.weight");
+         if (first == tensors.end() || last == tensors.end() || !tensors.count("body.0.rdb1.conv1.weight") ||
+diff --git a/src/model/upscaler/scale.hpp b/src/model/upscaler/scale.hpp
+index d4d10d3..601e9cc 100644
+--- a/src/model/upscaler/scale.hpp
++++ b/src/model/upscaler/scale.hpp
+@@ -8,7 +8,8 @@
+ namespace sd::upscaling {
+     enum class Architecture { Unknown,
+                               ESRGAN,
+-                              MoSR };
++                              MoSR,
++                              SPAN };
+     struct Description {
+         Architecture architecture = Architecture::Unknown;
+         int scale                 = 0;
+diff --git a/src/model/upscaler/span.hpp b/src/model/upscaler/span.hpp
+new file mode 100644
+index 0000000..41c437b
+--- /dev/null
++++ b/src/model/upscaler/span.hpp
+@@ -0,0 +1,121 @@
++#ifndef __SD_MODEL_UPSCALER_SPAN_HPP__
++#define __SD_MODEL_UPSCALER_SPAN_HPP__
++
++#include <cmath>
++#include <map>
++#include <memory>
++#include <string>
++
++#include "core/ggml_extend.h"
++#include "core/ggml_runner.h"
++#include "model/common/ggml_block.hpp"
++
++// SPAN (https://github.com/hongyuanyu/SPAN), the inference form: each Conv3XC is its merged 3x3 `eval_conv`.
++struct SPANConfig {
++    int scale = 0;
++    int dim   = 0;
++
++    bool is_valid() const { return scale > 0 && dim > 0; }
++
++    static SPANConfig detect_from_weights(const String2TensorStorage& tensors) {
++        SPANConfig config;
++        const auto first = tensors.find("conv_1.eval_conv.weight");
++        const auto up    = tensors.find("upsampler.0.weight");
++        if (first == tensors.end() || up == tensors.end() || first->second.n_dims != 4 || up->second.n_dims != 4 || first->second.ne[2] != 3 ||
++            tensors.count("no_norm") || !tensors.count("block_6.c3_r.eval_conv.weight") || !tensors.count("conv_cat.weight")) {
++            return config;
++        }
++        const int scale = (int)std::lround(std::sqrt((double)up->second.ne[3] / 3));
++        if (scale * scale * 3 == up->second.ne[3]) {
++            config.scale = scale;
++            config.dim   = (int)first->second.ne[3];
++        }
++        return config;
++    }
++};
++
++class SPANNet : public GGMLBlock {
++    SPANConfig config;
++
++    void add(const std::string& name, int in, int out, int k = 3) {
++        blocks[name] = std::shared_ptr<GGMLBlock>(new Conv2d(in, out, {k, k}, {1, 1}, {k / 2, k / 2}));
++    }
++    ggml_tensor* conv(GGMLRunnerContext* ctx, const std::string& name, ggml_tensor* x) {
++        return std::dynamic_pointer_cast<Conv2d>(blocks[name])->forward(ctx, x);
++    }
++
++public:
++    explicit SPANNet(SPANConfig config)
++        : config(config) {
++        add("conv_1.eval_conv", 3, config.dim);
++        for (int i = 1; i <= 6; i++) {
++            for (int c = 1; c <= 3; c++) {
++                add("block_" + std::to_string(i) + ".c" + std::to_string(c) + "_r.eval_conv", config.dim, config.dim);
++            }
++        }
++        add("conv_2.eval_conv", config.dim, config.dim);
++        add("conv_cat", config.dim * 4, config.dim, 1);
++        add("upsampler.0", config.dim, 3 * config.scale * config.scale);
++    }
++
++    ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x, ggml_tensor* mean) {
++        auto g       = ctx->ggml_ctx;
++        x            = ggml_scale(g, ggml_sub(g, x, mean), 255.f);
++        auto feature = conv(ctx, "conv_1.eval_conv", x);
++        auto h       = feature;
++        ggml_tensor *b1 = nullptr, *last_c1 = nullptr;
++        for (int i = 1; i <= 6; i++) {
++            const std::string p = "block_" + std::to_string(i) + ".c";
++            // The reference activates in place, so the last skip carries the activated value.
++            last_c1  = ggml_silu(g, conv(ctx, p + "1_r.eval_conv", h));
++            auto out = conv(ctx, p + "2_r.eval_conv", last_c1);
++            out                 = conv(ctx, p + "3_r.eval_conv", ggml_silu(g, out));
++            h                   = ggml_mul(g, ggml_add(g, out, h), ggml_scale_bias(g, ggml_sigmoid(g, out), 1.f, -0.5f));
++            if (i == 1) {
++                b1 = h;
++            }
++        }
++        h = conv(ctx, "conv_2.eval_conv", h);
++        h = ggml_concat(g, ggml_concat(g, feature, h, 2), ggml_concat(g, b1, last_c1, 2), 2);
++        h = conv(ctx, "upsampler.0", conv(ctx, "conv_cat", h));
++        // PixelShuffle: [n, c*r*r, h, w] -> [n, c, h*r, w*r]
++        const int64_t r = config.scale, W = h->ne[0], H = h->ne[1], n = h->ne[3];
++        h = ggml_cont(g, ggml_permute(g, ggml_reshape_4d(g, h, W, H, r, r * 3 * n), 1, 2, 0, 3));
++        h = ggml_cont(g, ggml_permute(g, ggml_reshape_4d(g, h, r * W, H, r, 3 * n), 0, 2, 1, 3));
++        return ggml_reshape_4d(g, h, r * W, r * H, 3, n);
++    }
++};
++
++struct SPANUpscaler : public GGMLRunner {
++    SPANConfig config;
++    std::unique_ptr<SPANNet> net;
++
++    SPANUpscaler(ggml_backend_t backend, const String2TensorStorage& tensors, std::shared_ptr<RunnerWeightManager> weight_manager)
++        : GGMLRunner(backend, weight_manager), config(SPANConfig::detect_from_weights(tensors)) {
++        if (config.is_valid()) {
++            net = std::make_unique<SPANNet>(config);
++            net->init(params_ctx, tensors, "");
++        }
++    }
++
++    std::string get_desc() override { return "span"; }
++
++    void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors) {
++        if (net) {
++            net->get_param_tensors(tensors);
++        }
++    }
++
++    sd::Tensor<float> compute(int n_threads, const sd::Tensor<float>& x) {
++        sd::Tensor<float> mean({1, 1, 3, 1}, {0.4488f, 0.4371f, 0.4040f});
++        auto graph = [&]() -> ggml_cgraph* {
++            ggml_cgraph* gf = new_graph_custom(4096);
++            auto ctx        = get_context();
++            ggml_build_forward_expand(gf, net->forward(&ctx, make_input(x), make_input(mean)));
++            return gf;
++        };
++        return restore_trailing_singleton_dims(GGMLRunner::compute(graph, n_threads, false), x.dim());
++    }
++};
++
++#endif  // __SD_MODEL_UPSCALER_SPAN_HPP__
+diff --git a/src/model_loader.cpp b/src/model_loader.cpp
+index cf39c17..b08a7d9 100644
+--- a/src/model_loader.cpp
++++ b/src/model_loader.cpp
+@@ -1,5 +1,6 @@
+ #include <algorithm>
+ #include <atomic>
++#include <condition_variable>
+ #include <chrono>
+ #include <cinttypes>
+ #include <cstdarg>
+@@ -1335,6 +1336,9 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+ 
+         std::atomic<size_t> tensor_idx(0);
+         std::atomic<bool> failed(false);
++        std::mutex progress_mutex;
++        std::condition_variable progress_cv;
++        std::atomic<int> workers_running(n_threads);
+         std::vector<std::thread> workers;
+         std::mutex backend_tensor_set_mutex;
+ 
+@@ -1538,7 +1542,14 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                     }
+ 
+                     bytes_processed.fetch_add((uint64_t)nbytes_to_read);
++                    progress_cv.notify_all();
+                 }
++                {
++                    // Under the lock, or the last worker's notice can fall between check and wait.
++                    std::lock_guard<std::mutex> lock(progress_mutex);
++                    workers_running.fetch_sub(1);
++                }
++                progress_cv.notify_all();
+                 if (zip != nullptr) {
+                     zip_close(zip);
+                 }
+@@ -1556,7 +1567,10 @@ bool ModelLoader::load_tensors(on_new_tensor_cb_t on_new_tensor_cb,
+                                   static_cast<int>(total_tensors_to_process),
+                                   bytes_processed.load(),
+                                   elapsed_seconds);
+-            std::this_thread::sleep_for(std::chrono::milliseconds(total_tensors_to_process <= 4 ? 10 : 200));
++            std::unique_lock<std::mutex> lock(progress_mutex);
++            progress_cv.wait_for(lock, std::chrono::milliseconds(total_tensors_to_process <= 4 ? 10 : 200), [&] {
++                return tensor_idx.load() != current_idx || failed.load() || workers_running.load() == 0;
++            });
+         }
+ 
+         for (auto& w : workers) {
+diff --git a/src/name_conversion.cpp b/src/name_conversion.cpp
+index e6d5255..32eb7a6 100644
+--- a/src/name_conversion.cpp
++++ b/src/name_conversion.cpp
+@@ -1497,6 +1497,8 @@ std::string convert_sep_to_dot(std::string name, SDVersion version) {
+         "double_blocks",
+         "txt_attn",
+         "img_attn",
++        "ffn_up_gate",
++        "ffn_down",
+         "input_blocks",
+         "output_blocks",
+         "middle_block",
+diff --git a/src/tokenizers/hf_tokenizer.cpp b/src/tokenizers/hf_tokenizer.cpp
+index 6e64018..d814bf1 100644
+--- a/src/tokenizers/hf_tokenizer.cpp
++++ b/src/tokenizers/hf_tokenizer.cpp
+@@ -3,12 +3,16 @@
+ #include <algorithm>
+ #include <array>
+ #include <climits>
++#include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <filesystem>
+ #include <fstream>
+ #include <queue>
+ #include <sstream>
+ #include <stdexcept>
++#include <sys/stat.h>
++#include <unistd.h>
+ #include <unordered_map>
+ #include <unordered_set>
+ 
+@@ -60,9 +64,64 @@ static uint64_t tokenizer_pair(int left, int right) {
+     return (static_cast<uint64_t>(left) << 32) | static_cast<uint32_t>(right);
+ }
+ 
++struct TokenizerBinWrite {
++    std::string buf;
++    void u8(uint8_t v) { buf.push_back(static_cast<char>(v)); }
++    void u32(uint32_t v) {
++        for (int i = 0; i < 4; i++) buf.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
++    }
++    void u64(uint64_t v) {
++        for (int i = 0; i < 8; i++) buf.push_back(static_cast<char>((v >> (8 * i)) & 0xff));
++    }
++    void i32(int32_t v) { u32(static_cast<uint32_t>(v)); }
++    void str(const std::string& v) {
++        u32(static_cast<uint32_t>(v.size()));
++        buf.append(v);
++    }
++};
++
++struct TokenizerBinRead {
++    const char* data;
++    size_t size;
++    size_t pos = 0;
++    bool ok  = true;
++    bool need(size_t n) {
++        if (!ok || n > size - pos) {
++            ok = false;
++            return false;
++        }
++        return true;
++    }
++    uint8_t u8() {
++        if (!need(1)) return 0;
++        return static_cast<uint8_t>(data[pos++]);
++    }
++    uint32_t u32() {
++        if (!need(4)) return 0;
++        uint32_t v = 0;
++        for (int i = 0; i < 4; i++) v |= static_cast<uint32_t>(static_cast<uint8_t>(data[pos++])) << (8 * i);
++        return v;
++    }
++    uint64_t u64() {
++        if (!need(8)) return 0;
++        uint64_t v = 0;
++        for (int i = 0; i < 8; i++) v |= static_cast<uint64_t>(static_cast<uint8_t>(data[pos++])) << (8 * i);
++        return v;
++    }
++    int32_t i32() { return static_cast<int32_t>(u32()); }
++    std::string str() {
++        uint32_t n = u32();
++        if (!need(n)) return {};
++        std::string v(data + pos, n);
++        pos += n;
++        return v;
++    }
++};
++
+ struct HFTokenizer::Impl {
+     struct Pattern {
+         std::string literal;
++        std::string regex_source;
+         std::shared_ptr<sd::Regex> regex;
+ 
+         explicit Pattern(const TokenizerJSON& config) {
+@@ -71,13 +130,26 @@ struct HFTokenizer::Impl {
+                 literal = config.at("String").get<std::string>();
+             } else {
+                 tokenizer_require(config.contains("Regex"), "unsupported pattern");
+-                regex = std::make_shared<sd::Regex>();
+-                std::string error;
+-                bool ok = regex->compile(config.at("Regex").get<std::string>(), &error);
+-                tokenizer_require(ok, "invalid regex: " + error);
++                compile(config.at("Regex").get<std::string>());
++            }
++        }
++
++        Pattern(std::string literal_, std::string regex_source_) : literal(std::move(literal_)), regex_source(std::move(regex_source_)) {
++            if (!regex_source.empty()) {
++                std::string source = regex_source;
++                regex_source.clear();
++                compile(source);
+             }
+         }
+ 
++        void compile(const std::string& source) {
++            regex_source = source;
++            regex        = std::make_shared<sd::Regex>();
++            std::string error;
++            bool ok = regex->compile(source, &error);
++            tokenizer_require(ok, "invalid regex: " + error);
++        }
++
+         bool matches(const std::string& text, std::vector<sd::Regex::Match>& result, std::string* error) const {
+             result.clear();
+             if (regex) {
+@@ -475,6 +547,161 @@ struct HFTokenizer::Impl {
+         return true;
+     }
+ 
++    void save(TokenizerBinWrite& w) const {
++        w.str(suffix);
++        w.i32(unk);
++        w.u8(fuse_unk);
++        w.u8(byte_fallback);
++        w.u8(ignore_merges);
++        w.u8(has_decoder);
++        w.u32(static_cast<uint32_t>(vocab.size()));
++        for (const auto& item : vocab) {
++            w.str(item.first);
++            w.i32(item.second);
++        }
++        w.u32(static_cast<uint32_t>(added_vocab.size()));
++        for (const auto& item : added_vocab) {
++            w.str(item.first);
++            w.i32(item.second);
++        }
++        w.u32(static_cast<uint32_t>(merges.size()));
++        for (const auto& item : merges) {
++            w.u64(item.first);
++            w.u64(item.second.rank);
++            w.i32(item.second.id);
++        }
++        w.u32(static_cast<uint32_t>(special_ids.size()));
++        for (int id : special_ids) w.i32(id);
++        w.u32(static_cast<uint32_t>(custom_tokens.size()));
++        for (const auto& token : custom_tokens) w.str(token);
++        auto save_steps = [&](const std::vector<Step>& steps) {
++            w.u32(static_cast<uint32_t>(steps.size()));
++            for (const auto& step : steps) {
++                w.str(step.type);
++                w.str(step.content);
++                w.str(step.behavior);
++                w.u8(step.invert);
++                w.u8(step.prefix_space);
++                w.u8(step.pattern ? 1 : 0);
++                if (step.pattern) {
++                    w.u8(step.pattern->regex ? 1 : 0);
++                    w.str(step.pattern->regex ? step.pattern->regex_source : step.pattern->literal);
++                }
++            }
++        };
++        save_steps(normalizers);
++        save_steps(pre_tokenizers);
++        save_steps(decoders);
++        auto save_trie = [&](const Trie& trie) {
++            w.u32(static_cast<uint32_t>(trie.nodes.size()));
++            for (const auto& node : trie.nodes) {
++                w.i32(node.id);
++                w.u32(static_cast<uint32_t>(node.children.size()));
++                for (const auto& child : node.children) {
++                    w.u8(child.first);
++                    w.u32(static_cast<uint32_t>(child.second));
++                }
++            }
++        };
++        save_trie(raw_added);
++        save_trie(normalized_added);
++    }
++
++    bool load(TokenizerBinRead& r) {
++        suffix         = r.str();
++        unk            = r.i32();
++        fuse_unk       = r.u8() != 0;
++        byte_fallback  = r.u8() != 0;
++        ignore_merges  = r.u8() != 0;
++        has_decoder    = r.u8() != 0;
++        uint32_t n     = r.u32();
++        if (!r.ok || n > 10000000) return false;
++        vocab.clear();
++        vocab.reserve(n);
++        for (uint32_t i = 0; i < n && r.ok; i++) {
++            std::string key = r.str();
++            int id          = r.i32();
++            vocab.emplace(std::move(key), id);
++        }
++        n = r.u32();
++        if (!r.ok || n > 10000000) return false;
++        added_vocab.clear();
++        added_vocab.reserve(n);
++        for (uint32_t i = 0; i < n && r.ok; i++) {
++            std::string key = r.str();
++            int id          = r.i32();
++            added_vocab.emplace(std::move(key), id);
++        }
++        tokens.clear();
++        tokens.reserve(vocab.size() + added_vocab.size());
++        for (const auto& item : vocab) tokens[item.second] = item.first;
++        for (const auto& item : added_vocab) tokens[item.second] = item.first;
++        n = r.u32();
++        if (!r.ok || n > 10000000) return false;
++        merges.clear();
++        merges.reserve(n);
++        for (uint32_t i = 0; i < n && r.ok; i++) {
++            uint64_t key = r.u64();
++            size_t rank  = static_cast<size_t>(r.u64());
++            int id       = r.i32();
++            merges[key]  = {rank, id};
++        }
++        n = r.u32();
++        if (!r.ok || n > 10000000) return false;
++        special_ids.clear();
++        for (uint32_t i = 0; i < n && r.ok; i++) special_ids.insert(r.i32());
++        n = r.u32();
++        if (!r.ok || n > 10000000) return false;
++        custom_tokens.clear();
++        custom_tokens.reserve(n);
++        for (uint32_t i = 0; i < n && r.ok; i++) custom_tokens.push_back(r.str());
++        auto load_steps = [&](std::vector<Step>& steps) {
++            uint32_t count = r.u32();
++            if (!r.ok || count > 1000) return false;
++            steps.clear();
++            steps.reserve(count);
++            for (uint32_t i = 0; i < count && r.ok; i++) {
++                Step step;
++                step.type           = r.str();
++                step.content        = r.str();
++                step.behavior       = r.str();
++                step.invert         = r.u8() != 0;
++                step.prefix_space   = r.u8() != 0;
++                bool has_pattern    = r.u8() != 0;
++                if (has_pattern) {
++                    bool is_regex = r.u8() != 0;
++                    std::string text = r.str();
++                    step.pattern = std::make_shared<Pattern>(is_regex ? std::string{} : text, is_regex ? text : std::string{});
++                }
++                steps.push_back(std::move(step));
++            }
++            return r.ok;
++        };
++        if (!load_steps(normalizers) || !load_steps(pre_tokenizers) || !load_steps(decoders)) return false;
++        auto load_trie = [&](Trie& trie) {
++            uint32_t count = r.u32();
++            if (!r.ok || count > 10000000) return false;
++            trie.nodes.clear();
++            trie.nodes.reserve(count);
++            for (uint32_t i = 0; i < count && r.ok; i++) {
++                Trie::Node node;
++                node.id        = r.i32();
++                uint32_t edges = r.u32();
++                if (!r.ok || edges > 256) return false;
++                for (uint32_t e = 0; e < edges && r.ok; e++) {
++                    unsigned char c = r.u8();
++                    size_t target   = r.u32();
++                    if (!r.ok || target >= count) return false;
++                    node.children.emplace(c, target);
++                }
++                trie.nodes.push_back(std::move(node));
++            }
++            return r.ok;
++        };
++        if (!load_trie(raw_added) || !load_trie(normalized_added)) return false;
++        return r.ok;
++    }
++
+     int lookup(const std::string& token) const {
+         auto added = added_vocab.find(token);
+         if (added != added_vocab.end()) {
+@@ -494,126 +721,218 @@ struct HFTokenizer::Impl {
+     }
+ };
+ 
+-HFTokenizer::HFTokenizer(const std::string& path)
+-    : impl_(new Impl) {
+-    std::ifstream stream(std::filesystem::u8path(path), std::ios::binary);
+-    tokenizer_require(stream.good(), "cannot open " + path);
+-    TokenizerJSON config;
+-    stream >> config;
+-    tokenizer_require(config.value("version", std::string("1.0")) == "1.0", "unsupported version");
+-    tokenizer_require(config.value("padding", TokenizerJSON()).is_null(), "JSON padding is unsupported; padding is controlled by the text encoder");
+-    tokenizer_require(config.value("truncation", TokenizerJSON()).is_null(), "JSON truncation is unsupported; truncation is controlled by the text encoder");
+-    const auto& model = config.at("model");
+-    tokenizer_require(model.at("type") == "BPE", "only BPE models are supported");
+-    tokenizer_require(model.value("dropout", TokenizerJSON()).is_null() || model.at("dropout") == 0, "BPE dropout is unsupported");
+-    const auto& prefix = model.value("continuing_subword_prefix", TokenizerJSON());
+-    tokenizer_require(prefix.is_null() || prefix == "", "nonempty continuing_subword_prefix is unsupported");
+-    const auto& suffix   = model.value("end_of_word_suffix", TokenizerJSON());
+-    impl_->suffix        = suffix.is_null() ? "" : suffix.get<std::string>();
+-    impl_->fuse_unk      = model.value("fuse_unk", false);
+-    impl_->byte_fallback = model.value("byte_fallback", false);
+-    impl_->ignore_merges = model.value("ignore_merges", false);
+-    tokenizer_require(model.at("vocab").is_object(), "BPE vocab must be an object");
+-    impl_->vocab.reserve(model.at("vocab").size());
+-    impl_->tokens.reserve(model.at("vocab").size());
+-    for (const auto& entry : model.at("vocab").items()) {
+-        impl_->add_token(entry.key(), tokenizer_id(entry.value()));
+-    }
+-    if (!model.value("unk_token", TokenizerJSON()).is_null()) {
+-        UNK_TOKEN  = model.at("unk_token").get<std::string>();
+-        impl_->unk = impl_->lookup(UNK_TOKEN);
+-        tokenizer_require(impl_->unk >= 0, "unk_token is absent from vocab");
+-    }
+-    UNK_TOKEN_ID = impl_->unk;
+-    tokenizer_require(model.at("merges").is_array(), "BPE merges must be an array");
+-    impl_->merges.reserve(model.at("merges").size());
+-    size_t rank = 0;
+-    for (const auto& merge : model.at("merges")) {
+-        std::string left, right;
+-        if (merge.is_string()) {
+-            auto value = merge.get<std::string>();
+-            auto space = value.find(' ');
+-            tokenizer_require(space != std::string::npos && value.find(' ', space + 1) == std::string::npos, "invalid legacy BPE merge");
+-            left  = value.substr(0, space);
+-            right = value.substr(space + 1);
+-        } else {
+-            tokenizer_require(merge.is_array() && merge.size() == 2, "BPE merge must contain two tokens");
+-            left  = merge.at(0).get<std::string>();
+-            right = merge.at(1).get<std::string>();
+-        }
+-        int a = impl_->lookup(left), b = impl_->lookup(right), id = impl_->lookup(left + right);
+-        tokenizer_require(a >= 0 && b >= 0 && id >= 0, "BPE merge references a missing vocab token");
+-        impl_->merges[tokenizer_pair(a, b)] = {rank++, id};
+-    }
+-    Impl::parse_steps(config.value("normalizer", TokenizerJSON()), "normalizer", impl_->normalizers);
+-    Impl::parse_steps(config.value("pre_tokenizer", TokenizerJSON()), "pre_tokenizer", impl_->pre_tokenizers);
+-    impl_->has_decoder = !config.value("decoder", TokenizerJSON()).is_null();
+-    Impl::parse_steps(config.value("decoder", TokenizerJSON()), "decoder", impl_->decoders);
+-    size_t next_added_id = impl_->vocab.size();
+-    for (const auto& token : config.value("added_tokens", TokenizerJSON::array())) {
+-        for (const char* flag : {"single_word", "lstrip", "rstrip"}) {
+-            tokenizer_require(!token.value(flag, false), std::string("added_tokens.") + flag + "=true is unsupported");
+-        }
+-        auto content = token.at("content").get<std::string>();
+-        tokenizer_require(!content.empty(), "empty added token is unsupported");
+-        int id = tokenizer_id(token.at("id"));
+-        if (impl_->lookup(content) < 0) {
+-            tokenizer_require(static_cast<size_t>(id) == next_added_id++, "nonconsecutive added token IDs would be reassigned by Hugging Face tokenizers");
+-        }
+-        impl_->add_token(content, id, true);
+-        if (token.value("special", false)) {
+-            special_tokens.push_back(content);
+-            impl_->special_ids.insert(id);
+-        }
+-        bool normalized     = token.value("normalized", true);
+-        std::string pattern = content;
+-        if (normalized) {
+-            std::string error;
+-            bool ok = impl_->normalize(content, pattern, &error);
+-            tokenizer_require(ok, error);
+-        }
+-        tokenizer_require(!pattern.empty(), "added token normalizes to an empty string");
+-        (normalized ? impl_->normalized_added : impl_->raw_added).add(pattern, id);
+-    }
+-    const auto& processor = config.value("post_processor", TokenizerJSON());
+-    BOS_TOKEN_ID = EOS_TOKEN_ID = -1;
+-    if (!processor.is_null()) {
+-        auto type    = processor.at("type").get<std::string>();
+-        auto special = [&](const TokenizerJSON& pair) {
+-            tokenizer_require(pair.is_array() && pair.size() == 2, "invalid postprocessor special token");
+-            int id = tokenizer_id(pair.at(1));
+-            tokenizer_require(impl_->lookup(pair.at(0).get<std::string>()) == id, "postprocessor token/ID does not match vocab");
+-            return id;
++HFTokenizer::HFTokenizer(const std::string& path) {
++    struct stat st;
++    bool have_stamp = stat(path.c_str(), &st) == 0;
++    uint64_t stamp  = 0;
++    std::string cache_path;
++    if (have_stamp) {
++        stamp = (static_cast<uint64_t>(st.st_size) * 1099511628211ull) ^
++                (static_cast<uint64_t>(st.st_mtim.tv_sec) * 1469598103934665603ull) ^
++                static_cast<uint64_t>(st.st_mtim.tv_nsec);
++        uint64_t h = 1469598103934665603ull;
++        auto mix = [&](const void* p, size_t n) {
++            const unsigned char* c = static_cast<const unsigned char*>(p);
++            for (size_t i = 0; i < n; i++) { h ^= c[i]; h *= 1099511628211ull; }
+         };
+-        if (type == "RobertaProcessing") {
+-            BOS_TOKEN_ID = special(processor.at("cls"));
+-            EOS_TOKEN_ID = special(processor.at("sep"));
+-        } else if (type == "TemplateProcessing") {
+-            bool seen_sequence = false;
+-            for (const auto& item : processor.at("single")) {
+-                if (item.contains("Sequence")) {
+-                    tokenizer_require(!seen_sequence && item.at("Sequence").at("id") == "A", "single template must contain exactly one sequence A");
+-                    seen_sequence = true;
+-                } else {
+-                    auto name         = item.at("SpecialToken").at("id").get<std::string>();
+-                    const auto& token = processor.at("special_tokens").at(name);
+-                    tokenizer_require(token.at("ids").size() == 1 && token.at("tokens").size() == 1, "multi-ID template special tokens are unsupported");
+-                    int id      = special(TokenizerJSON::array({token.at("tokens").at(0), token.at("ids").at(0)}));
+-                    int& target = seen_sequence ? EOS_TOKEN_ID : BOS_TOKEN_ID;
+-                    tokenizer_require(target < 0, "single template supports at most one prefix and one suffix token");
+-                    target = id;
++        mix(path.data(), path.size());
++        mix(&stamp, sizeof stamp);
++        char hex[17];
++        snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(h));
++        const char* env = getenv("KILN_TOKENIZER_CACHE");
++        std::string dir = env && *env ? std::string(env) : std::string("/dev/shm/kiln-tokenizer");
++        if (!env || !*env) {
++            if (mkdir(dir.c_str(), 0700) != 0 && !std::filesystem::is_directory(dir)) {
++                const char* home = getenv("HOME");
++                dir = std::string(home && *home ? home : "/tmp") + "/.cache/kiln/tokenizer";
++                std::error_code ec;
++                std::filesystem::create_directories(dir, ec);
++            }
++        }
++        cache_path = dir + "/" + hex + ".bin";
++        std::ifstream cache(cache_path, std::ios::binary);
++        if (cache.good()) {
++            std::string data((std::istreambuf_iterator<char>(cache)), std::istreambuf_iterator<char>());
++            TokenizerBinRead r{data.data(), data.size()};
++            char magic[8];
++            if (r.need(8)) {
++                memcpy(magic, r.data, 8);
++                r.pos = 8;
++            }
++            bool good = data.size() >= 16 && memcmp(magic, "KTOK2\0\0\0", 8) == 0 && r.u64() == stamp;
++            try {
++                if (good) {
++                    impl_.reset(new Impl);
++                    good = impl_->load(r);
++                    if (good) {
++                        UNK_TOKEN     = r.str();
++                        UNK_TOKEN_ID  = r.i32();
++                        BOS_TOKEN_ID  = r.i32();
++                        EOS_TOKEN_ID  = r.i32();
++                        add_bos_token = r.u8() != 0;
++                        add_eos_token = r.u8() != 0;
++                        uint32_t n    = r.u32();
++                        if (!r.ok || n > 1000000) good = false;
++                        special_tokens.clear();
++                        for (uint32_t i = 0; good && i < n; i++) special_tokens.push_back(r.str());
++                        good = good && r.ok && r.pos == r.size;
++                    }
++                    if (good) {
++                        BOS_TOKEN = decode_token(BOS_TOKEN_ID);
++                        EOS_TOKEN = decode_token(EOS_TOKEN_ID);
++                        set_padding(0, false);
++                        return;
++                    }
+                 }
++            } catch (...) {
++                good = false;
+             }
+-            tokenizer_require(seen_sequence, "single template has no sequence A");
+-        } else {
+-            tokenizer_require(type == "ByteLevel", "unsupported post_processor: " + type);
+         }
+     }
+-    add_bos_token = BOS_TOKEN_ID >= 0;
+-    add_eos_token = EOS_TOKEN_ID >= 0;
+-    BOS_TOKEN     = decode_token(BOS_TOKEN_ID);
+-    EOS_TOKEN     = decode_token(EOS_TOKEN_ID);
+-    set_padding(0, false);
++    impl_.reset(new Impl);
++    auto parse_json = [&]() {
++        std::ifstream stream(std::filesystem::u8path(path), std::ios::binary);
++        tokenizer_require(stream.good(), "cannot open " + path);
++        TokenizerJSON config;
++        stream >> config;
++        tokenizer_require(config.value("version", std::string("1.0")) == "1.0", "unsupported version");
++        tokenizer_require(config.value("padding", TokenizerJSON()).is_null(), "JSON padding is unsupported; padding is controlled by the text encoder");
++        tokenizer_require(config.value("truncation", TokenizerJSON()).is_null(), "JSON truncation is unsupported; truncation is controlled by the text encoder");
++        const auto& model = config.at("model");
++        tokenizer_require(model.at("type") == "BPE", "only BPE models are supported");
++        tokenizer_require(model.value("dropout", TokenizerJSON()).is_null() || model.at("dropout") == 0, "BPE dropout is unsupported");
++        const auto& prefix = model.value("continuing_subword_prefix", TokenizerJSON());
++        tokenizer_require(prefix.is_null() || prefix == "", "nonempty continuing_subword_prefix is unsupported");
++        const auto& suffix   = model.value("end_of_word_suffix", TokenizerJSON());
++        impl_->suffix        = suffix.is_null() ? "" : suffix.get<std::string>();
++        impl_->fuse_unk      = model.value("fuse_unk", false);
++        impl_->byte_fallback = model.value("byte_fallback", false);
++        impl_->ignore_merges = model.value("ignore_merges", false);
++        tokenizer_require(model.at("vocab").is_object(), "BPE vocab must be an object");
++        impl_->vocab.reserve(model.at("vocab").size());
++        impl_->tokens.reserve(model.at("vocab").size());
++        for (const auto& entry : model.at("vocab").items()) {
++            impl_->add_token(entry.key(), tokenizer_id(entry.value()));
++        }
++        if (!model.value("unk_token", TokenizerJSON()).is_null()) {
++            UNK_TOKEN  = model.at("unk_token").get<std::string>();
++            impl_->unk = impl_->lookup(UNK_TOKEN);
++            tokenizer_require(impl_->unk >= 0, "unk_token is absent from vocab");
++        }
++        UNK_TOKEN_ID = impl_->unk;
++        tokenizer_require(model.at("merges").is_array(), "BPE merges must be an array");
++        impl_->merges.reserve(model.at("merges").size());
++        size_t rank = 0;
++        for (const auto& merge : model.at("merges")) {
++            std::string left, right;
++            if (merge.is_string()) {
++                auto value = merge.get<std::string>();
++                auto space = value.find(' ');
++                tokenizer_require(space != std::string::npos && value.find(' ', space + 1) == std::string::npos, "invalid legacy BPE merge");
++                left  = value.substr(0, space);
++                right = value.substr(space + 1);
++            } else {
++                tokenizer_require(merge.is_array() && merge.size() == 2, "BPE merge must contain two tokens");
++                left  = merge.at(0).get<std::string>();
++                right = merge.at(1).get<std::string>();
++            }
++            int a = impl_->lookup(left), b = impl_->lookup(right), id = impl_->lookup(left + right);
++            tokenizer_require(a >= 0 && b >= 0 && id >= 0, "BPE merge references a missing vocab token");
++            impl_->merges[tokenizer_pair(a, b)] = {rank++, id};
++        }
++        Impl::parse_steps(config.value("normalizer", TokenizerJSON()), "normalizer", impl_->normalizers);
++        Impl::parse_steps(config.value("pre_tokenizer", TokenizerJSON()), "pre_tokenizer", impl_->pre_tokenizers);
++        impl_->has_decoder = !config.value("decoder", TokenizerJSON()).is_null();
++        Impl::parse_steps(config.value("decoder", TokenizerJSON()), "decoder", impl_->decoders);
++        size_t next_added_id = impl_->vocab.size();
++        for (const auto& token : config.value("added_tokens", TokenizerJSON::array())) {
++            for (const char* flag : {"single_word", "lstrip", "rstrip"}) {
++                tokenizer_require(!token.value(flag, false), std::string("added_tokens.") + flag + "=true is unsupported");
++            }
++            auto content = token.at("content").get<std::string>();
++            tokenizer_require(!content.empty(), "empty added token is unsupported");
++            int id = tokenizer_id(token.at("id"));
++            if (impl_->lookup(content) < 0) {
++                tokenizer_require(static_cast<size_t>(id) == next_added_id++, "nonconsecutive added token IDs would be reassigned by Hugging Face tokenizers");
++            }
++            impl_->add_token(content, id, true);
++            if (token.value("special", false)) {
++                special_tokens.push_back(content);
++                impl_->special_ids.insert(id);
++            }
++            bool normalized     = token.value("normalized", true);
++            std::string pattern = content;
++            if (normalized) {
++                std::string error;
++                bool ok = impl_->normalize(content, pattern, &error);
++                tokenizer_require(ok, error);
++            }
++            tokenizer_require(!pattern.empty(), "added token normalizes to an empty string");
++            (normalized ? impl_->normalized_added : impl_->raw_added).add(pattern, id);
++        }
++        const auto& processor = config.value("post_processor", TokenizerJSON());
++        BOS_TOKEN_ID = EOS_TOKEN_ID = -1;
++        if (!processor.is_null()) {
++            auto type    = processor.at("type").get<std::string>();
++            auto special = [&](const TokenizerJSON& pair) {
++                tokenizer_require(pair.is_array() && pair.size() == 2, "invalid postprocessor special token");
++                int id = tokenizer_id(pair.at(1));
++                tokenizer_require(impl_->lookup(pair.at(0).get<std::string>()) == id, "postprocessor token/ID does not match vocab");
++                return id;
++            };
++            if (type == "RobertaProcessing") {
++                BOS_TOKEN_ID = special(processor.at("cls"));
++                EOS_TOKEN_ID = special(processor.at("sep"));
++            } else if (type == "TemplateProcessing") {
++                bool seen_sequence = false;
++                for (const auto& item : processor.at("single")) {
++                    if (item.contains("Sequence")) {
++                        tokenizer_require(!seen_sequence && item.at("Sequence").at("id") == "A", "single template must contain exactly one sequence A");
++                        seen_sequence = true;
++                    } else {
++                        auto name         = item.at("SpecialToken").at("id").get<std::string>();
++                        const auto& token = processor.at("special_tokens").at(name);
++                        tokenizer_require(token.at("ids").size() == 1 && token.at("tokens").size() == 1, "multi-ID template special tokens are unsupported");
++                        int id      = special(TokenizerJSON::array({token.at("tokens").at(0), token.at("ids").at(0)}));
++                        int& target = seen_sequence ? EOS_TOKEN_ID : BOS_TOKEN_ID;
++                        tokenizer_require(target < 0, "single template supports at most one prefix and one suffix token");
++                        target = id;
++                    }
++                }
++                tokenizer_require(seen_sequence, "single template has no sequence A");
++            } else {
++                tokenizer_require(type == "ByteLevel", "unsupported post_processor: " + type);
++            }
++        }
++        add_bos_token = BOS_TOKEN_ID >= 0;
++        add_eos_token = EOS_TOKEN_ID >= 0;
++        BOS_TOKEN     = decode_token(BOS_TOKEN_ID);
++        EOS_TOKEN     = decode_token(EOS_TOKEN_ID);
++            set_padding(0, false);
++    };
++    parse_json();
++    if (have_stamp && !cache_path.empty()) {
++        TokenizerBinWrite w;
++        w.buf.append("KTOK2\0\0\0", 8);
++        w.u64(stamp);
++        impl_->save(w);
++        w.str(UNK_TOKEN);
++        w.i32(UNK_TOKEN_ID);
++        w.i32(BOS_TOKEN_ID);
++        w.i32(EOS_TOKEN_ID);
++        w.u8(add_bos_token);
++        w.u8(add_eos_token);
++        w.u32(static_cast<uint32_t>(special_tokens.size()));
++        for (const auto& token : special_tokens) w.str(token);
++        std::string tmp = cache_path + "." + std::to_string(getpid()) + ".tmp";
++        FILE* f = fopen(tmp.c_str(), "wb");
++        if (f) {
++            bool ok = fwrite(w.buf.data(), 1, w.buf.size(), f) == w.buf.size();
++            ok = fclose(f) == 0 && ok;
++            if (ok) rename(tmp.c_str(), cache_path.c_str());
++            else unlink(tmp.c_str());
++        }
++    }
+ }
+ 
+ HFTokenizer::~HFTokenizer() = default;
+diff --git a/src/weights/residency_reclaim.cpp b/src/weights/residency_reclaim.cpp
+index bbfcb31..ed5c309 100644
+--- a/src/weights/residency_reclaim.cpp
++++ b/src/weights/residency_reclaim.cpp
+@@ -81,6 +81,15 @@ namespace sd::weights {
+             // A block still being filled holds no copy yet; it stays until its read completes or rolls back.
+             allocation.fixed |= std::any_of(block->states.begin(), block->states.end(),
+                                             [&](const TensorState* state) { return state && state->storage_copy() != block.get(); });
++            // The last use of a LoRA variant whose merged copies are made from this block; UINT64_MAX when the request prepares it.
++            uint64_t merged_use = 0;
++            for (auto* state : block->states) {
++                if (!state || host || !needs_lora_staging(*state))
++                    continue;
++                const auto weight = reinterpret_cast<WeightId>(state);
++                const bool wanted = plan.required.count(weight) != 0 || plan.protected_weights.count(weight) != 0;
++                merged_use        = wanted ? UINT64_MAX : std::max(merged_use, state->last_use_epoch);
++            }
+             for (auto* state : block->states) {
+                 if (!state)
+                     continue;
+@@ -101,7 +110,10 @@ namespace sd::weights {
+                     // LoRA merge mode only uses these weights during merges, which reload them as needed.
+                     const bool adapter      = state->component == ModelComponent::LoRA && state->resource->has_loras_ &&
+                                               state->pin_count() == 0 && !plan.required.count(copy.weight);
+-                    copy.superseded         = adapter || (needs_lora_staging(*state) && (state->staged() || state->pin_count() == 0));
++                    // The base model an idle variant shares this block with does not keep it: it reads its file again when it runs.
++                    const bool idle_base    = !needs_lora_staging(*state) && state->pin_count() == 0 && state->last_use_epoch < merged_use &&
++                                              !plan.required.count(copy.weight) && !plan.protected_weights.count(copy.weight);
++                    copy.superseded         = adapter || idle_base || (needs_lora_staging(*state) && (state->staged() || state->pin_count() == 0));
+                     copy.leased             = copy.leased || (state->staged() && !copy.superseded);
+                     copy.has_lower_location = next_residency_backend(*state, state->params_backend()) != nullptr;
+                     if (!copy.has_lower_location && !state->staged() && preserves_batch_merge(*state))

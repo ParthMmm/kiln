@@ -1,0 +1,248 @@
+namespace kiln
+
+priv fn test_model(file: str, folder: str) -> ModelFile {
+    ModelFile { file: file.clone(), folder: folder.clone(), sha256: "", bytes: 0, license: "MIT" }
+}
+
+priv fn test_recipe(family: str) -> Recipe {
+    let tokenizer: Option<ModelFile> = .None
+    if family == "moss_image" { tokenizer = .Some(test_model("tok.json", "text_encoders")) }
+    let sampler: str = "er_sde"
+    let scheduler: str = "discrete"
+    let shift: f64 = 5.0
+    let width: u64 = 832
+    let height: u64 = 1216
+    let steps: u64 = 25
+    let cfg: f64 = 2.0
+    let cache: f64 = 0.8
+    if family == "z_image" { sampler = "euler"; scheduler = "discrete"; shift = 3.0; width = 1024; height = 1024; steps = 8; cfg = 1.0; cache = 0.0 }
+    if family == "flux2_klein" { sampler = "euler"; scheduler = "flux2"; shift = 1.0; width = 1024; height = 1024; steps = 4; cfg = 1.0; cache = 0.0 }
+    Recipe {
+        name: "test-$family", about: "test", family: family.clone(), vram_gb: 6,
+        files: RecipeFiles {
+            base: test_model("base.safetensors", "diffusion_models"),
+            text_encoder: test_model("te.safetensors", "text_encoders"),
+            vae: test_model("vae.safetensors", "vae"),
+            tokenizer,
+            upscaler: test_model("up.safetensors", "upscale_models"),
+        },
+        defaults: RecipeDefaults { width, height, steps, cfg, cache, upscale: true, sampler: .Some(sampler), scheduler: .Some(scheduler), shift: .Some(shift) },
+        limits: RecipeLimits { min_steps: 1, max_steps: 150 },
+    }
+}
+
+priv fn job_for(r: Recipe) -> Job {
+    let j = default_job()
+    j.id = "k1"
+    j.prompt = "a \"red\" fox"
+    j.recipe = r.name.clone()
+    j.base = r.files.base.file.clone()
+    j.text_encoder = r.files.text_encoder.file.clone()
+    j.vae = r.files.vae.file.clone()
+    j.width = r.defaults.width
+    j.height = r.defaults.height
+    j.steps = r.defaults.steps
+    j.cfg = r.defaults.cfg
+    j.cache = r.defaults.cache
+    j.upscale = r.defaults.upscale
+    j.sampler = effective_sampler(r)
+    j.scheduler = effective_scheduler(r)
+    j.seed = 7
+    return resolve_job(j, 7)
+}
+
+priv fn test_places() -> Places { Places { dir: "/d", models: "/m", engine: "/e", out: "/o" } }
+
+priv fn test_paths(r: Recipe) -> ModelPaths {
+    let tokenizer = ""
+    if r.files.tokenizer is .Some(_) { tokenizer = "/e/tokenizer.json" }
+    ModelPaths {
+        base: "/m/diffusion_models/${r.files.base.file}", text_encoder: "/m/text_encoders/${r.files.text_encoder.file}",
+        vae: "/m/vae/${r.files.vae.file}", tokenizer, upscaler: "/e/${r.files.upscaler.file}", loras: [],
+    }
+}
+
+priv fn tune_of(mode: str) -> Tune { Tune { lora_mode: mode.clone(), vram: "11.2", decode_tile: 0, upscale_tile: 0 } }
+
+test "guidance stops half way, and a prompt cannot end its string" {
+    let r = test_recipe("moss_image")
+    let j = job_for(r)
+    let s = match script_of(j, r, test_paths(r), tune_of("forward")) { .Ok(x) => x, .Err(_) => "" }
+    let start = s.find("schedule = [") ?? 0
+    let line = s.split("\n").filter { l => l.contains("schedule = [") }[0].clone()
+    let list = (line.split_once("schedule = [") ?? std.text.Pair { before: "", after: "" }).after
+    let each = (list.split_once("]") ?? std.text.Pair { before: "", after: "" }).before.split(", ")
+    assert start > 0 && each.len() == 25 && each[11] == each[0] && each[12] == "1.0" && each[24] == "1.0" && each[0] != "1.0"
+    assert s.contains("encode_prompt(text, \"a \\\"red\\\" fox\")")
+    assert s.contains("return {image = upscale(") && picture_path(test_places(), j) == "/o/k1.png"
+}
+
+test "a LoRA changes the model, and cannot name a file elsewhere" {
+    let r = test_recipe("moss_image")
+    let j = job_for(r)
+    let paths = test_paths(r)
+    assert !(match script_of(j, r, paths, tune_of("forward")) { .Ok(s) => s, .Err(_) => "" }).contains("apply_loras")
+    j.loras.push(Lora { file: "film_grain.safetensors", strength: 0.4 })
+    paths.loras.push("/m/loras/film_grain.safetensors")
+    let merged = match script_of(j, r, paths, tune_of("merge")) { .Ok(s) => s, .Err(_) => "" }
+    assert merged.contains("/m/loras/film_grain.safetensors") && merged.contains("mode = \"merge\"")
+    let forward = match script_of(j, r, paths, tune_of("forward")) { .Ok(s) => s, .Err(_) => "" }
+    assert forward.contains("mode = \"forward\"")
+    let one = match script_of(j, r, paths, tune_of("merge"), [("/d/joined/1.safetensors", 1.0)]) { .Ok(s) => s, .Err(_) => "" }
+    assert one.contains("load_loras([\"/d/joined/1.safetensors\"]), weights = [1.0]") && !one.contains("film_grain")
+    assert wrong_with(r, j).is_none()
+    j.loras.push(Lora { file: "../secret.safetensors", strength: 1.0 })
+    assert wrong_with(r, j).is_some()
+}
+
+test "control characters in model and LoRA names are refused" {
+    let r = test_recipe("moss_image")
+    let j = job_for(r)
+    for bad in ["a\tb.safetensors", "a\nb.safetensors", "a\rb.safetensors", "a\x7fb.safetensors"] {
+        j.base = bad.clone()
+        assert wrong_with(r, j).is_some()
+    }
+    j.base = BASE.clone()
+    for bad in ["a\tb.safetensors", "a\nb.safetensors", "a\rb.safetensors", "a\x7fb.safetensors"] {
+        j.loras = [Lora { file: bad.clone(), strength: 1.0 }]
+        assert wrong_with(r, j).is_some()
+    }
+    j.loras = [Lora { file: "a b.safetensors", strength: 1.0 }]
+    assert wrong_with(r, j).is_none()
+}
+
+test "bad sizes are refused, and a job survives its file" {
+    let r = test_recipe("moss_image")
+    let j = job_for(r)
+    j.width = 833
+    assert wrong_with(r, j).is_some()
+    assert job_text(job_to_json(j)) is .Ok(_)
+    j.width = 1024
+    let text = job_to_json(j)
+    let back: Option<Job> = match job_text(text) { .Ok(b) => .Some(b.0), .Err(_) => .None }
+    assert match back { .Some(b) => b.prompt == j.prompt && b.width == 1024 && b.sampler == j.sampler && b.scheduler == j.scheduler, .None => false }
+}
+
+test "step limits come from the recipe, and the cache can be off" {
+    let r = test_recipe("moss_image")
+    let j = job_for(r)
+    j.steps = 8
+    assert wrong_with(r, j).is_none()
+    j.steps = 24
+    j.cache = 0.0
+    assert wrong_with(r, j).is_none() && (match script_of(j, r, test_paths(r), tune_of("merge")) { .Ok(s) => s, .Err(_) => "cache(" }).contains("cache(") == false
+    let narrow = test_recipe("moss_image")
+    narrow.limits.min_steps = 10
+    narrow.limits.max_steps = 20
+    j.steps = 9
+    assert wrong_with(narrow, j).is_some()
+    j.steps = 21
+    assert wrong_with(narrow, j).is_some()
+    j.steps = 10
+    assert wrong_with(narrow, j).is_none()
+}
+
+test "sampler and scheduler names are checked, and the error lists them" {
+    let r = test_recipe("z_image")
+    let j = job_for(r)
+    j.sampler = "nope"
+    let bad_sampler = wrong_with(r, j) ?? ""
+    assert bad_sampler.contains("euler") && bad_sampler.contains("er_sde")
+    j.sampler = "euler"
+    j.scheduler = "nope"
+    let bad_scheduler = wrong_with(r, j) ?? ""
+    assert bad_scheduler.contains("discrete") && bad_scheduler.contains("flux2")
+    j.scheduler = "discrete"
+    assert wrong_with(r, j).is_none()
+}
+
+test "BREAK and a negative at cfg 1 are refused" {
+    let r = test_recipe("z_image")
+    let j = job_for(r)
+    assert has_break("a BREAK b") && has_break("(BREAK)") && !has_break("BREAKFAST") && !has_break("break")
+    j.prompt = "a fox BREAK a moon"
+    assert wrong_with(r, j).is_some()
+    j.prompt = "a fox"
+    j.negative = "a BREAK"
+    assert wrong_with(r, j).is_some()
+    j.negative = "blurry"
+    assert wrong_with(r, j).is_some()
+    j.cfg = 2.0
+    assert wrong_with(r, j).is_none()
+}
+
+test "each family writes its own script" {
+    let moss = test_recipe("moss_image")
+    let mj = job_for(moss)
+    let ms = match script_of(mj, moss, test_paths(moss), tune_of("forward")) { .Ok(s) => s, .Err(_) => "" }
+    assert ms.contains("family = \"moss_image\"") && ms.contains("attn_type = \"int8\"") && ms.contains("tokenizer = \"/e/tokenizer.json\"")
+    assert ms.contains("scheduler = \"discrete\"") && ms.contains("flow_shift = 5") && ms.contains("method = \"er_sde\"")
+    assert ms.contains("negative = encode_prompt") && ms.contains("cfg(predictor(model, positive)")
+    let z = test_recipe("z_image")
+    let zj = job_for(z)
+    let zs = match script_of(zj, z, test_paths(z), tune_of("forward")) { .Ok(s) => s, .Err(_) => "" }
+    assert zs.contains("family = \"z_image\"") && zs.contains("params_backend = \"cpu\"")
+    assert !zs.contains("negative") && !zs.contains("cfg(") && zs.contains("positive = encode_prompt") && zs.contains("guided = predictor(model, positive)")
+    assert zs.contains("scheduler = \"discrete\"") && zs.contains("flow_shift = 3") && zs.contains("method = \"euler\"")
+    assert zs.contains("load_upscaler(\"/e/up.safetensors\", tile_size = 0, params_backend = \"cpu\")")
+    let f = test_recipe("flux2_klein")
+    let fj = job_for(f)
+    let fs = match script_of(fj, f, test_paths(f), tune_of("forward")) { .Ok(s) => s, .Err(_) => "" }
+    assert fs.contains("family = \"flux2_klein\"") && fs.contains("params_backend = \"cpu\"")
+    assert fs.contains("scheduler = \"flux2\"") && fs.contains("flow_shift = 1") && !fs.contains("negative")
+    zj.cfg = 2.0
+    zj.negative = "blurry"
+    let zc = match script_of(zj, z, test_paths(z), tune_of("forward")) { .Ok(s) => s, .Err(_) => "" }
+    assert zc.contains("negative = encode_prompt") && zc.contains("cfg(predictor(model, positive)")
+    mj.cfg = 1.0
+    mj.negative = ""
+    let mc = match script_of(mj, moss, test_paths(moss), tune_of("forward")) { .Ok(s) => s, .Err(_) => "" }
+    assert !mc.contains("negative = encode_prompt") && !mc.contains("cfg(") && mc.contains("guided = predictor(model, positive)")
+}
+
+test "an unknown family is an input error" {
+    let r = test_recipe("moss_image")
+    r.family = "nope"
+    let j = job_for(r)
+    assert wrong_with(r, j) is .Some(_)
+    assert script_of(j, r, test_paths(r), tune_of("forward")) is .Err(_)
+}
+
+test "takes lists what a recipe can follow with its defaults" {
+    let moss = test_recipe("moss_image")
+    let mj = takes_json(moss)
+    assert mj.contains("\"width\":832") && mj.contains("\"steps\":25") && mj.contains("\"sampler\":\"er_sde\"") && mj.contains("\"negative\":\"\"")
+    let z = test_recipe("z_image")
+    let zj = takes_json(z)
+    assert zj.contains("\"width\":1024") && zj.contains("\"steps\":8") && zj.contains("\"sampler\":\"euler\"") && zj.contains("\"scheduler\":\"discrete\"") && !zj.contains("\"negative\"")
+    let f = test_recipe("flux2_klein")
+    let fj = takes_json(f)
+    assert fj.contains("\"scheduler\":\"flux2\"") && fj.contains("\"steps\":4") && !fj.contains("\"negative\"")
+}
+
+test "the facts name each file and leave the prompt out" {
+    let r = test_recipe("moss_image")
+    let j = job_for(r)
+    let paths = test_paths(r)
+    j.loras.push(Lora { file: "a.safetensors", strength: 0.4 })
+    paths.loras.push("/m/loras/a.safetensors")
+    assert files_of(j, paths).len() == 6
+    let f = facts_of(r, j, tune_of("merge"), "sd", "[]", "{}", 6.5, true, Ready { files: [], note: "", joined: 2, stronger: ["slider.safetensors"] }, "{}")
+    // `kiln feedback --job` sends what follows `loraMode`, and that leaves this machine.
+    let sent = (f.split_once("\"loraMode\"") ?? std.text.Pair { before: "", after: "" }).after
+    assert sent.contains("\"lorasJoined\":2") && !sent.contains(".safetensors") && f.contains("\"strongerThanApart\":[\"slider.safetensors\"]")
+    assert f.contains("\"outputWidth\":1664") && f.contains("\"cold\":true") && !f.contains("fox") && f.contains("\"scheduler\":\"discrete\"") && f.contains("\"sampler\":\"er_sde\"") && f.contains("\"shift\":5")
+}
+
+test "spans" {
+    assert parse_span("15m") == Option.Some(900_000) && parse_span("90") == Option.Some(90_000) && parse_span("2h") == Option.Some(7_200_000)
+    assert parse_span("").is_none() && parse_span("x").is_none() && parse_span("3h").is_none()
+}
+
+/// The ledger, `kiln report` and other programs read these names. Add fields at will, but
+/// never rename, drop or change the unit of one that is here.
+test "the names in facts.time stay" {
+    let made = time_of(Start { waiting: 3.25, joining: 0.5, why: "card", free_vram_mib: 9000, free_ram_mib: 7000, cpu_pressure: 4.5 }, "{\"seconds\":{\"load\":6.08,\"encode\":0.68,\"draw\":8.62,\"decode\":1.05,\"upscale\":0.25,\"save\":1.13},\"stepSeconds\":[0.612,0.004],\"stepCached\":[0,1],\"sigmas\":[1.0]}", 3, 2)
+    for part in ["\"waiting\":3.25", "\"loading\":6.08", "\"joining\":0.5", "\"text\":0.68", "\"drawing\":8.62", "\"decoding\":1.05", "\"upscaling\":0.25", "\"saving\":1.13", "\"warm\":false", "\"coldBecause\":\"card\"", "\"loras\":3", "\"joined\":2", "\"freeVramMiB\":9000", "\"freeRamMiB\":7000", "\"cpuPressure\":4.5", "\"stepSeconds\":[0.612,0.004]", "\"stepCached\":[0,1]"] { assert made.contains(part) }
+    assert time_of(Start {}, "{}", 0, 0).contains("\"warm\":true,\"coldBecause\":\"\"") && time_of(Start {}, "{}", 0, 0).contains("\"stepSeconds\":[],\"stepCached\":[]")
+}
