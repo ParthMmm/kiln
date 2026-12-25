@@ -139,6 +139,14 @@ priv fn print(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$tex
 
 pub fn read_or_empty(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
 
+/// Atomic write without fsync, for transient IPC files (state, label, flags) that must never stall on a busy disk.
+pub fn write_fast(path: str, text: str) needs { std.sys.Fs } { std.sys.Fs.write_atomic(path, text) ?? () }
+
+/// Writes a transient file only when its text changed.
+pub fn write_if_changed(path: str, text: str) needs { std.sys.Fs } {
+    if read_or_empty(path) != text { write_fast(path, text) }
+}
+
 /// Adds to a file that is never rewritten.
 priv fn append(path: str, line: str) needs { std.sys.Fs, std.sys.Stdio } {
     try {
@@ -250,9 +258,10 @@ pub fn make_folders(dir: str) needs { std.sys.Fs } {
 pub enum Submit { Queued, Refused(str), NoWorker(str) }
 
 /// Checks every file of every job first, then queues them all. Returns what is wrong.
-pub fn submit(dir: str, jobs: Vec<Job>, tune: Tune) -> Submit needs { Tool } {
+pub fn submit(dir: str, jobs: Vec<Job>, tune: Tune) -> Submit needs { Tool, Engine } {
     make_folders(dir)
     // Hashes are taken here, before a job waits for the GPU. Each file is read once in its life.
+    let hashed: Vec<str> = []
     for job in jobs {
         if !job.script.is_empty() { continue }
         let recipe = match load_recipe(dir, job.recipe.clone()) {
@@ -263,7 +272,12 @@ pub fn submit(dir: str, jobs: Vec<Job>, tune: Tune) -> Submit needs { Tool } {
             .Ok(p) => p,
             .Err(why) => return .Refused(why),
         }
-        for f in files_of(job, paths) { let _ = sha_of(dir, f.1) }
+        for f in files_of(job, paths) {
+            if !hashed.contains(f.1.clone()) {
+                let _ = sha_of(dir, f.1)
+                hashed.push(f.1.clone())
+            }
+        }
     }
     for job in jobs {
         let kept: bool = try { std.sys.Fs.write_atomic("$dir/queue/${job.id}.json", job_to_json(job))?; true } catch { std.sys.IoError { .. } => false }
@@ -272,6 +286,10 @@ pub fn submit(dir: str, jobs: Vec<Job>, tune: Tune) -> Submit needs { Tool } {
         ask_to_stay(dir, Stay { until: now_ms() + warm_ms, priority: job.priority.clone(), vram: tune.vram.clone(), now: false, recipe: if job.script.is_empty() { job.recipe.clone() } else { "" } })
     }
     std.sys.Fs.remove("$dir/failed") ?? ()
+    // When a warm worker already holds worker.lock and is not leaving, it wakes on inotify without spawning start.sh.
+    if Engine.lives("$dir/worker.lock") != 0 && !exists("$dir/leave") && read_or_empty("$dir/state") == "warm" {
+        return .Queued
+    }
     match kick(dir) {
         .Some(why) => .NoWorker(why),
         .None => .Queued,
@@ -404,9 +422,9 @@ priv fn stop_verb(dir: str, p: Parsed) -> u8 needs { Tool } {
     if !all && p.words.is_empty() { say("stop needs an id, or --all"); return 2 }
     if all {
         for id in ids_in(dir, "queue") { stop_queued(dir, id) }
-        for id in ids_in(dir, "running") { std.sys.write_text(cancel_file(dir, id), "") ?? () }
+        for id in ids_in(dir, "running") { write_fast(cancel_file(dir, id), "") }
         std.sys.Fs.remove("$dir/stay.json") ?? ()
-        std.sys.write_text("$dir/leave", "") ?? ()
+        write_fast("$dir/leave", "")
         return status_verb(dir, false)
     }
     for id in p.words {
@@ -416,7 +434,7 @@ priv fn stop_verb(dir: str, p: Parsed) -> u8 needs { Tool } {
         if exists("$dir/queue/$id.json") {
             stop_queued(dir, id)
         } else if exists("$dir/running/$id.json") {
-            std.sys.write_text(cancel_file(dir, id), "") ?? ()
+            write_fast(cancel_file(dir, id), "")
         }
     }
     status_verb(dir, false)
@@ -436,13 +454,14 @@ priv fn priority_in_queue(dir: str) -> Option<str> needs { std.sys.Fs } {
 /// class to ask gpu-cell for, or prints nothing when nobody needs them any more.
 priv fn ready(dir: str) -> u8 needs { Tool, std.sys.Net, std.sys.Poll } {
     let quiet: u64 = 0
+    let last_state: str = ""
     while true {
-        std.sys.write_text("$dir/state", "waits for the card") ?? ()
+        if last_state != "waits for the card" { write_fast("$dir/state", "waits for the card"); last_state = "waits for the card" }
         if priority_in_queue(dir) is .Some(priority) { print(gpu_class(priority)); return 0 }
         let stay = stay_of(dir)
         if stay.until <= now_ms() { return 1 }
         if stay.now { print(gpu_class(stay.priority)); return 0 }
-        std.sys.write_text("$dir/state", "away, comes back when the card is quiet") ?? ()
+        if last_state != "away, comes back when the card is quiet" { write_fast("$dir/state", "away, comes back when the card is quiet"); last_state = "away, comes back when the card is quiet" }
         quiet = if card_is_quiet() { quiet + 1 } else { 0 }
         if quiet >= QUIET_LOOKS { print("batch"); return 0 }
         std.sys.Clock.sleep(std.time.millis(1000))
@@ -581,7 +600,7 @@ priv fn work(dir: str) -> u8 needs { Tool, Engine, JoinC, std.sys.Net, std.sys.P
     let left = read_or_empty("$dir/left")
     let why_cold: str = if !left.is_empty() { left.clone() } else if exists("$dir/worker.pid") { "lost" } else { "first" }
     std.sys.Fs.remove("$dir/left") ?? ()
-    std.sys.write_text("$dir/worker.pid", "${std.sys.Process.pid()}") ?? ()
+    write_fast("$dir/worker.pid", "${std.sys.Process.pid()}")
     let p = places(dir)
     if Engine.open("${p.engine}/libstable-diffusion.so", dir) != 0 {
         let why = read_or_empty("$dir/error")
@@ -609,6 +628,7 @@ priv fn work(dir: str) -> u8 needs { Tool, Engine, JoinC, std.sys.Net, std.sys.P
     let nobody_at = began
     let loaded: str = ""
     let loaded_key: str = ""
+    let last_state: str = ""
     let looks: u64 = 0
     while !exists("$dir/leave") {
         let drew = next(dir, p, tune, mut loaded, why_cold, limit, mut loaded_key)
@@ -616,12 +636,19 @@ priv fn work(dir: str) -> u8 needs { Tool, Engine, JoinC, std.sys.Net, std.sys.P
         let stay = stay_of(dir)
         if !drew && !stay.recipe.is_empty() && (loaded.is_empty() || stay.now) {
             let other = !loaded_key.starts_with("${stay.recipe}|")
-            if (loaded.is_empty() || other) && !load_ahead(dir, p, stay, mut loaded, mut loaded_key, limit) { return 1 }
+            if (loaded.is_empty() || other) {
+                last_state = "loading"
+                if !load_ahead(dir, p, stay, mut loaded, mut loaded_key, limit) { return 1 }
+            }
             if stay.now { ask_to_stay(dir, Stay { now: false, until: stay.until, priority: stay.priority.clone(), vram: stay.vram.clone(), recipe: stay.recipe.clone() }) }
         }
-        std.sys.write_text("$dir/state", "warm") ?? ()
+        if last_state != "warm" { write_fast("$dir/state", "warm"); last_state = "warm" }
         if !drew {
-            if stay.until <= now_ms() { std.sys.write_text("$dir/left", "idle") ?? (); return 0 }
+            if stay.until <= now_ms() {
+                if !ids_in(dir, "queue").is_empty() { continue }
+                write_fast("$dir/left", "idle")
+                return 0
+            }
             let _ = Engine.watch_wait(LOOK_MS.to_u32())
         }
         looks += 1
@@ -632,17 +659,17 @@ priv fn work(dir: str) -> u8 needs { Tool, Engine, JoinC, std.sys.Net, std.sys.P
         if line is .Nobody || line is .Agent { nobody_at = now }
         if gives_back(line, own, drew, now - last_drew, now - began, now - nobody_at) {
             // The next starter waits for this worker's lock and brings the models back.
-            std.sys.write_text("$dir/left", "card") ?? ()
+            write_fast("$dir/left", "card")
             let _ = kick(dir)
             return 0
         }
     }
-    std.sys.write_text("$dir/left", "stopped") ?? ()
+    write_fast("$dir/left", "stopped")
     0
 }
 
 priv fn load_ahead(dir: str, p: Places, stay: Stay, mut loaded: str, mut loaded_key: str, limit: u32) -> bool needs { Tool, Engine } {
-    std.sys.write_text("$dir/state", "loading") ?? ()
+    write_fast("$dir/state", "loading")
     let script: str = ""
     let key: str = ""
     match warm_up_script(dir, p, stay.recipe) {

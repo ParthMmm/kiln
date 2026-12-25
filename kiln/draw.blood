@@ -113,7 +113,7 @@ pub fn draw_verb(dir: str, p: Parsed) -> u8 needs { Tool, Engine } {
         .Ok(_) => {},
         .Err(why) => { say(why); return 2 },
     }
-    std.sys.write_text("$dir/label", one(p, "--label") ?? "kiln") ?? ()
+    write_if_changed("$dir/label", one(p, "--label") ?? "kiln")
     let ahead0 = ids_in(dir, "running").len() + ids_in(dir, "queue").len()
     let aheads: Vec<u64> = []
     for i in 0..jobs.len() {
@@ -181,7 +181,7 @@ pub fn follow(dir: str, jobs: Vec<Job>, aheads: Vec<u64>, as_json: bool) -> u8 n
                 if claim(dir, id) {
                     write_failed(dir, watches[i].job.clone(), .Stopped)
                 } else if exists("$dir/running/$id.json") {
-                    std.sys.write_text(cancel_file(dir, id), "") ?? ()
+                    write_fast(cancel_file(dir, id), "")
                 }
             }
         }
@@ -242,7 +242,7 @@ pub fn follow(dir: str, jobs: Vec<Job>, aheads: Vec<u64>, as_json: bool) -> u8 n
                     }
                 }
             } else if exists("$dir/queue/$id.json") {
-                if looks % 100 == 99 && !gives_up(dir, id) { let _ = kick(dir) }
+                if looks % 10 == 9 && !gives_up(dir, id) { let _ = kick(dir) }
             }
             left += 1
         }

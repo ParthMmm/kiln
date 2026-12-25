@@ -796,7 +796,7 @@ pub fn run_verb(dir: str, p: Parsed) -> u8 needs { Tool, Engine } {
         say("a job with the id ${job.id} is already in work")
         return 2
     }
-    std.sys.write_text("$dir/label", one(p, "--label") ?? "kiln") ?? ()
+    write_if_changed("$dir/label", one(p, "--label") ?? "kiln")
     let ahead = ids_in(dir, "running").len() + ids_in(dir, "queue").len()
     match submit(dir, [job.clone()], tune) {
         .Refused(why) => { say(why); return 2 },

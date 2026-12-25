@@ -35,9 +35,12 @@ static typeof(&sd_tensor_rank) tensor_rank;
 static typeof(&sd_dgl_ctx_cancel) cancel;
 static typeof(&sd_dgl_ctx_unload_models) unload_models;
 static typeof(&sd_device_memory) device_memory;
+static typeof(&sd_dgl_ctx_set_progress_callback) set_progress;
 static char *cancel_file, *owner_lock;
 static size_t card_peak;
 static bool preview_wanted = true;
+static double last_poll_time;
+static char last_progress_line[96];
 
 // Inotify watches for a folder: the folder itself and any listed subfolders. Only names that matter wake.
 static int watch_fd = -1, watch_parent = -1;
@@ -113,8 +116,16 @@ uint32_t kiln_watch_wait(uint32_t ms) {
     }
 }
 
+static void on_progress(const sd_generation_progress_t *p, void *data);
+
 void kiln_preview_want(uint32_t on) {
-    preview_wanted = on != 0;
+    bool want = on != 0;
+    if (want == preview_wanted) return;
+    preview_wanted = want;
+    if (context && set_progress) {
+        const sd_progress_options_t options = {.preview = {.mode = want ? "proj" : "none", .interval = 2, .denoised = true}};
+        set_progress(context, on_progress, NULL, &options);
+    }
 }
 
 static volatile sig_atomic_t asked_to_end;
@@ -306,8 +317,9 @@ static void on_progress(const sd_generation_progress_t *p, void *data) {
     const uint8_t *rgb = NULL;
     uint32_t width = 0, height = 0;
     const char *stage = p->stage ? p->stage : "work";
+    bool is_sampling = p->stage_data && !strcmp(stage, "sampling");
     snprintf(line, sizeof line, "%s %lld/%lld", stage, (long long)p->completed, (long long)p->total);
-    if (p->stage_data && !strcmp(stage, "sampling")) {
+    if (is_sampling) {
         // The picture as the model sees it now, one pixel for each 8 or 16 of the real one.
         const sd_sampling_progress_t *s = p->stage_data;
         snprintf(line, sizeof line, "%s %lld/%lld %d", stage, (long long)p->completed, (long long)p->total, s->sample_pass);
@@ -319,11 +331,19 @@ static void on_progress(const sd_generation_progress_t *p, void *data) {
             height = (uint32_t)tensor_dim(t, 2);
         }
     }
-    show(line, rgb, width, height);
-    // `kiln stop ID` leaves this file. The engine then ends the run between two steps.
-    if ((cancel_file && *cancel_file && !access(cancel_file, F_OK)) || (owner_lock && *owner_lock && !lives(owner_lock))) cancel(context);
-    size_t free_bytes = 0, all_bytes = 0;
-    if (device_memory("CUDA0", &free_bytes, &all_bytes) && all_bytes - free_bytes > card_peak) card_peak = all_bytes - free_bytes;
+    double now = clock_now();
+    bool due = is_sampling || (now - last_poll_time >= 0.1);
+    if (rgb || (due && strcmp(line, last_progress_line))) {
+        snprintf(last_progress_line, sizeof last_progress_line, "%s", line);
+        show(line, rgb, width, height);
+    }
+    if (due) {
+        last_poll_time = now;
+        // `kiln stop ID` leaves this file. The engine then ends the run between two steps.
+        if ((cancel_file && *cancel_file && !access(cancel_file, F_OK)) || (owner_lock && *owner_lock && !lives(owner_lock))) cancel(context);
+        size_t free_bytes = 0, all_bytes = 0;
+        if (device_memory("CUDA0", &free_bytes, &all_bytes) && all_bytes - free_bytes > card_peak) card_peak = all_bytes - free_bytes;
+    }
 }
 
 static uint32_t failed(const char *why) {
@@ -415,6 +435,7 @@ uint32_t kiln_open(const char *lib, size_t lib_n, const char *dir, size_t dir_n)
     cancel = p_sd_dgl_ctx_cancel;
     unload_models = (typeof(unload_models))dlsym(h, "sd_dgl_ctx_unload_models");
     device_memory = p_sd_device_memory;
+    set_progress = p_sd_dgl_ctx_set_progress_callback;
     tensor_rank = p_sd_tensor_rank;
     p_sd_set_log_callback(on_log, NULL, false);
     context = p_sd_dgl_ctx_create();
@@ -717,6 +738,8 @@ uint32_t kiln_run_script(
     sd_dgl_result_t *result = NULL;
     memset(&spent, 0, sizeof spent);
     memset(&steps, 0, sizeof steps);
+    last_poll_time = 0;
+    last_progress_line[0] = 0;
     card_peak = 0;
     alarm(limit);
     atomic_store(&gave_way, false);
@@ -869,6 +892,8 @@ static uint32_t run_picture(const char *script, size_t n, bool limited, const ch
     sd_dgl_result_t *result = NULL;
     memset(&spent, 0, sizeof spent);
     memset(&steps, 0, sizeof steps);
+    last_poll_time = 0;
+    last_progress_line[0] = 0;
     card_peak = 0;
     double began = clock_now();
     alarm(limit);
