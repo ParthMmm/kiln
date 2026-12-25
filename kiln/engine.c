@@ -1,5 +1,6 @@
 // The bridge to stable-diffusion.cpp. The library loads with dlopen, so only the worker pays for it.
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -311,6 +312,172 @@ static void show_ends(void) {
     pthread_mutex_unlock(&shown.lock);
 }
 
+// Background PNG saver for consecutive pictures: when another job is already in `queue/`, picture N's
+// PNG compression, disk write, `done/ID.json`, `running/ID.json` removal and ledger append run here
+// while the worker starts picture N+1 on the card.
+static struct {
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    bool active;        // save in progress (waiting for png_write and/or commit)
+    bool has_image;     // png_write work ready
+    bool has_commit;    // done/running/ledger metadata ready
+    uint8_t *rgb;
+    uint32_t width, height;
+    char *target, *note;
+    char *done_path, *done_json, *fail_json, *running_path, *ledger_path, *ledger_line;
+} saver = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
+
+static bool write_atomic_fast(const char *path, const char *data) {
+    char part[PATH_MAX];
+    int n = snprintf(part, sizeof part, "%s.part", path);
+    if (n <= 0 || (size_t)n >= sizeof part) return false;
+    int fd = open(part, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return false;
+    size_t len = strlen(data), off = 0;
+    bool ok = true;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w <= 0) { ok = false; break; }
+        off += (size_t)w;
+    }
+    if (close(fd) != 0) ok = false;
+    if (ok && rename(part, path) != 0) ok = false;
+    if (!ok) unlink(part);
+    return ok;
+}
+
+static void append_fast(const char *path, const char *line) {
+    if (!path || !*path || !line || !*line) return;
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    size_t len = strlen(line), off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, line + off, len - off);
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    close(fd);
+}
+
+static void *save_worker(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&saver.lock);
+    for (;;) {
+        while (!saver.has_image) pthread_cond_wait(&saver.changed, &saver.lock);
+        uint8_t *rgb = saver.rgb;
+        uint32_t width = saver.width, height = saver.height;
+        char *target = saver.target, *note = saver.note;
+        saver.rgb = NULL;
+        saver.target = NULL;
+        saver.note = NULL;
+        saver.has_image = false;
+        pthread_mutex_unlock(&saver.lock);
+
+        bool ok = (target && rgb) ? png_write(target, rgb, width, height, note) : false;
+        free(rgb);
+        free(target);
+        free(note);
+
+        pthread_mutex_lock(&saver.lock);
+        while (!saver.has_commit) pthread_cond_wait(&saver.changed, &saver.lock);
+        char *done_path = saver.done_path, *done_json = saver.done_json, *fail_json = saver.fail_json;
+        char *running_path = saver.running_path, *ledger_path = saver.ledger_path, *ledger_line = saver.ledger_line;
+        saver.done_path = saver.done_json = saver.fail_json = saver.running_path = saver.ledger_path = saver.ledger_line = NULL;
+        saver.has_commit = false;
+        pthread_mutex_unlock(&saver.lock);
+
+        if (done_path && *done_path) {
+            write_atomic_fast(done_path, ok ? done_json : fail_json);
+            if (running_path && *running_path) unlink(running_path);
+            if (ok && ledger_path && *ledger_path && ledger_line && *ledger_line) append_fast(ledger_path, ledger_line);
+        }
+        free(done_path);
+        free(done_json);
+        free(fail_json);
+        free(running_path);
+        free(ledger_path);
+        free(ledger_line);
+
+        pthread_mutex_lock(&saver.lock);
+        saver.active = false;
+        pthread_cond_broadcast(&saver.changed);
+    }
+    return NULL;
+}
+
+static void save_wait_internal(void) {
+    pthread_mutex_lock(&saver.lock);
+    while (saver.active) pthread_cond_wait(&saver.changed, &saver.lock);
+    pthread_mutex_unlock(&saver.lock);
+}
+
+void kiln_save_wait(void) {
+    save_wait_internal();
+}
+
+static bool async_save_in_flight;
+
+uint32_t kiln_save_pending(void) {
+    return async_save_in_flight ? 1 : 0;
+}
+
+void kiln_save_commit(const char *done_path, size_t done_path_n, const char *done_json, size_t done_json_n,
+                      const char *fail_json, size_t fail_json_n, const char *running_path, size_t running_path_n,
+                      const char *ledger_path, size_t ledger_path_n, const char *ledger_line, size_t ledger_line_n) {
+    async_save_in_flight = false;
+    pthread_mutex_lock(&saver.lock);
+    saver.done_path = text(done_path, done_path_n);
+    saver.done_json = text(done_json, done_json_n);
+    saver.fail_json = text(fail_json, fail_json_n);
+    saver.running_path = text(running_path, running_path_n);
+    saver.ledger_path = text(ledger_path, ledger_path_n);
+    saver.ledger_line = text(ledger_line, ledger_line_n);
+    saver.has_commit = true;
+    pthread_cond_broadcast(&saver.changed);
+    pthread_mutex_unlock(&saver.lock);
+}
+
+static bool queue_has_next(void) {
+    if (!folder || !*folder) return false;
+    char qdir[PATH_MAX];
+    int n = snprintf(qdir, sizeof qdir, "%s/queue", folder);
+    if (n <= 0 || (size_t)n >= sizeof qdir) return false;
+    DIR *d = opendir(qdir);
+    if (!d) return false;
+    bool found = false;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        size_t len = strlen(e->d_name);
+        if (len > 5 && !strcmp(e->d_name + len - 5, ".json")) { found = true; break; }
+    }
+    closedir(d);
+    return found;
+}
+
+static bool save_start_async(const sd_dgl_result_t *result, const char *path, const char *note) {
+    const sd_tensor_t *t = result_tensor(result, "image");
+    if (!t || tensor_type(t) != SD_TENSOR_U8 || tensor_rank(t) < 3 || tensor_dim(t, 0) != 3) return false;
+    uint32_t w = (uint32_t)tensor_dim(t, 1), h = (uint32_t)tensor_dim(t, 2);
+    size_t nbytes = (size_t)w * h * 3;
+    uint8_t *copy = malloc(nbytes);
+    if (!copy) return false;
+    memcpy(copy, tensor_data(t), nbytes);
+    save_wait_internal();
+    pthread_mutex_lock(&saver.lock);
+    saver.rgb = copy;
+    saver.width = w;
+    saver.height = h;
+    saver.target = strdup(path);
+    saver.note = note && *note ? strdup(note) : NULL;
+    saver.active = true;
+    saver.has_image = true;
+    saver.has_commit = false;
+    async_save_in_flight = true;
+    pthread_cond_broadcast(&saver.changed);
+    pthread_mutex_unlock(&saver.lock);
+    return true;
+}
+
 static void on_progress(const sd_generation_progress_t *p, void *data) {
     (void)data;
     char line[sizeof shown.line];
@@ -460,6 +627,9 @@ uint32_t kiln_open(const char *lib, size_t lib_n, const char *dir, size_t dir_n)
     pthread_t writer;
     if (pthread_create(&writer, NULL, show_writer, NULL)) return failed("cannot start a thread");
     pthread_detach(writer);
+    pthread_t saver_t;
+    if (pthread_create(&saver_t, NULL, save_worker, NULL)) return failed("cannot start a thread");
+    pthread_detach(saver_t);
     return 0;
 }
 
@@ -907,8 +1077,13 @@ static uint32_t run_picture(const char *script, size_t n, bool limited, const ch
         set_access(context, NULL, NULL);
         free_policy(&policy);
     }
+    async_save_in_flight = false;
     char *target = text(path, path_n);
-    bool saved = status != SD_STATUS_OK || !*target || save(result, target, embed ? source : NULL);
+    bool saved = true;
+    if (status == SD_STATUS_OK && *target) {
+        if (queue_has_next()) saved = save_start_async(result, target, embed ? source : NULL);
+        else saved = save(result, target, embed ? source : NULL);
+    }
     free(target);
     show_ends();
     double rest = clock_now() - began - spent.load - spent.encode - spent.draw - spent.decode - spent.upscale;

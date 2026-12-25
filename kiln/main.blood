@@ -59,6 +59,9 @@ pub extern service Engine {
     fn watch_wait(ms: u32) -> u32 = "kiln_watch_wait";
     fn preview_want(on: u32) -> () = "kiln_preview_want";
     fn unload() -> u32 = "kiln_unload";
+    fn save_pending() -> u32 = "kiln_save_pending";
+    fn save_commit(done_path: [u8], done_json: [u8], fail_json: [u8], running_path: [u8], ledger_path: [u8], ledger_line: [u8]) -> () = "kiln_save_commit";
+    fn save_wait() -> () = "kiln_save_wait";
 }
 
 bundle Tool = { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio }
@@ -557,7 +560,17 @@ priv fn draw(dir: str, p: Places, job: Job, tune: Tune, mut loaded: str, why_col
     let ran = read_or_empty("$dir/ran")
     let facts = facts_of(recipe, job, used, read_or_empty("${p.engine}/version").trim(), files_json(dir, job, paths), ran, seconds, cold, ready, time_of(start, ran, job.loras.len(), ready.joined))
     let last = event_done(job, path, seconds, !cold, facts)
-    write_last(dir, job, last)
+    if Engine.save_pending() != 0 {
+        let ledger_path: str = if job.private { "" } else { "$dir/ledger.jsonl" }
+        let ledger_line: str = if job.private { "" } else {
+            let created = std.time.format_rfc3339(std.sys.Clock.wall())
+            let open: view str = last[0..last.len() - 1]
+            "$open,\"job\":${job_to_json(job)},\"created\":\"$created\"}\n"
+        }
+        Engine.save_commit("$dir/done/${job.id}.json", last, event_failed(job.id, .Engine), "$dir/running/${job.id}.json", ledger_path, ledger_line)
+    } else {
+        write_last(dir, job, last)
+    }
 }
 
 /// Moves the oldest job to `running` and draws it. False when the queue is empty.
@@ -638,7 +651,7 @@ priv fn work(dir: str) -> u8 needs { Tool, Engine, JoinC, std.sys.Net, std.sys.P
             let other = !loaded_key.starts_with("${stay.recipe}|")
             if (loaded.is_empty() || other) {
                 last_state = "loading"
-                if !load_ahead(dir, p, stay, mut loaded, mut loaded_key, limit) { return 1 }
+                if !load_ahead(dir, p, stay, mut loaded, mut loaded_key, limit) { Engine.save_wait(); return 1 }
             }
             if stay.now { ask_to_stay(dir, Stay { now: false, until: stay.until, priority: stay.priority.clone(), vram: stay.vram.clone(), recipe: stay.recipe.clone() }) }
         }
@@ -646,6 +659,7 @@ priv fn work(dir: str) -> u8 needs { Tool, Engine, JoinC, std.sys.Net, std.sys.P
         if !drew {
             if stay.until <= now_ms() {
                 if !ids_in(dir, "queue").is_empty() { continue }
+                Engine.save_wait()
                 write_fast("$dir/left", "idle")
                 return 0
             }
@@ -659,11 +673,13 @@ priv fn work(dir: str) -> u8 needs { Tool, Engine, JoinC, std.sys.Net, std.sys.P
         if line is .Nobody || line is .Agent { nobody_at = now }
         if gives_back(line, own, drew, now - last_drew, now - began, now - nobody_at) {
             // The next starter waits for this worker's lock and brings the models back.
+            Engine.save_wait()
             write_fast("$dir/left", "card")
             let _ = kick(dir)
             return 0
         }
     }
+    Engine.save_wait()
     write_fast("$dir/left", "stopped")
     0
 }
