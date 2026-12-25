@@ -211,7 +211,8 @@ pub fn follow(dir: str, jobs: Vec<Job>, aheads: Vec<u64>, as_json: bool) -> u8 n
                     watches[i].started = true
                     if as_json { event(event_started(id)) }
                 }
-                let now = read_or_empty("$dir/progress")
+                let drawing = read_or_empty("$dir/drawing")
+                let now = if drawing.is_empty() || drawing == id { read_or_empty("$dir/progress") } else { "" }
                 if now.starts_with("sampling ") {
                     let rest = now.replace("sampling ", "")
                     let words = rest.split(" ")

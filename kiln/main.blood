@@ -389,14 +389,24 @@ priv fn status_verb(dir: str, as_json: bool) -> u8 needs { Tool } {
     let now = now_ms()
     let state = state_of(dir)
     if as_json {
+        let drawing = read_or_empty("$dir/drawing")
+        let prog = std.json.encode(read_or_empty("$dir/progress"))
         let runs: Vec<str> = []
-        for id in running { runs.push("{\"id\":${std.json.encode(id)},\"progress\":${std.json.encode(read_or_empty("$dir/progress"))}}") }
+        for id in running {
+            let p_json: view str = if drawing.is_empty() || drawing == id { prog } else { "\"saving\"" }
+            runs.push("{\"id\":${std.json.encode(id)},\"progress\":$p_json}")
+        }
         let waits: Vec<str> = []
         for id in queued { waits.push(std.json.encode(id)) }
         print("{\"state\":${std.json.encode(state)},\"running\":[${std.text.join(runs, ",")}],\"waiting\":[${std.text.join(waits, ",")}]}")
         return 0
     }
-    for id in running { print("$id runs: ${read_or_empty("$dir/progress")}") }
+    let drawing = read_or_empty("$dir/drawing")
+    let prog = read_or_empty("$dir/progress")
+    for id in running {
+        let p_str: view str = if drawing.is_empty() || drawing == id { prog } else { "saving" }
+        print("$id runs: $p_str")
+    }
     for id in queued { print("$id waits") }
     if queued.is_empty() && running.is_empty() { print("no jobs") }
     print(if state != "cold" && left > now { "$state, for ${(left - now) / 1000} s more" } else { state })
@@ -515,6 +525,7 @@ priv fn draw(dir: str, p: Places, job: Job, tune: Tune, mut loaded: str, why_col
     if job.private && Engine.lives(owner) == 0 { write_failed(dir, job, .Stopped); return }
     Engine.watch(cancel_file(dir, job.id), owner)
     Engine.preview_want(if job.preview { 1 } else { 0 })
+    write_fast("$dir/drawing", job.id)
     std.sys.Fs.remove("$dir/preview.png") ?? ()
     let embed: u32 = if job.embed { 1 } else { 0 }
     let yields: u32 = if job.priority == "interactive" { 0 } else { 1 }
@@ -680,6 +691,7 @@ priv fn work(dir: str) -> u8 needs { Tool, Engine, JoinC, std.sys.Net, std.sys.P
         }
     }
     Engine.save_wait()
+    std.sys.Fs.remove("$dir/drawing") ?? ()
     write_fast("$dir/left", "stopped")
     0
 }

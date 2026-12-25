@@ -388,7 +388,19 @@ static void *save_worker(void *arg) {
 
         if (done_path && *done_path) {
             write_atomic_fast(done_path, ok ? done_json : fail_json);
-            if (running_path && *running_path) unlink(running_path);
+            if (running_path && *running_path) {
+                unlink(running_path);
+                if (folder && *folder) {
+                    const char *base = strrchr(running_path, '/');
+                    base = base ? base + 1 : running_path;
+                    size_t blen = strlen(base);
+                    if (blen > 5 && !strcmp(base + blen - 5, ".json")) {
+                        char cpath[PATH_MAX];
+                        int cn = snprintf(cpath, sizeof cpath, "%s/live/%.*s.cancel", folder, (int)(blen - 5), base);
+                        if (cn > 0 && (size_t)cn < sizeof cpath) unlink(cpath);
+                    }
+                }
+            }
             if (ok && ledger_path && *ledger_path && ledger_line && *ledger_line) append_fast(ledger_path, ledger_line);
         }
         free(done_path);
@@ -462,13 +474,17 @@ static bool save_start_async(const sd_dgl_result_t *result, const char *path, co
     uint8_t *copy = malloc(nbytes);
     if (!copy) return false;
     memcpy(copy, tensor_data(t), nbytes);
+    char *target_copy = strdup(path);
+    if (!target_copy) { free(copy); return false; }
+    char *note_copy = note && *note ? strdup(note) : NULL;
+    if (note && *note && !note_copy) { free(copy); free(target_copy); return false; }
     save_wait_internal();
     pthread_mutex_lock(&saver.lock);
     saver.rgb = copy;
     saver.width = w;
     saver.height = h;
-    saver.target = strdup(path);
-    saver.note = note && *note ? strdup(note) : NULL;
+    saver.target = target_copy;
+    saver.note = note_copy;
     saver.active = true;
     saver.has_image = true;
     saver.has_commit = false;
@@ -630,6 +646,7 @@ uint32_t kiln_open(const char *lib, size_t lib_n, const char *dir, size_t dir_n)
     pthread_t saver_t;
     if (pthread_create(&saver_t, NULL, save_worker, NULL)) return failed("cannot start a thread");
     pthread_detach(saver_t);
+    atexit(save_wait_internal);
     return 0;
 }
 
