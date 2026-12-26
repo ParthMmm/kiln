@@ -39,8 +39,8 @@ draws '-resize 50%'; run 1 moss; said 'could not be compared'; draws '-evaluate 
 # A changed recipe and model are named.
 draws ''; echo other >"$base"; sed -i 's/"steps": 25/"steps": 24/' "$d/home/recipes/moss.json"
 run 0 moss; said 'the settings of the recipe'; said 'the file has other contents now'
-# A lost or replaced approved picture and missing models are not a pass; other recipes are still checked.
-run 1; said 'z-image-turbo: not checked'; said 'moss: holds'
+# A recipe without its models is skipped, but skipping alone is not a pass. A lost or replaced approved picture is none either.
+run 0; said 'z-image-turbo: skipped, not installed'; said 'moss: holds'; run 1 z-image-turbo; said 'skipped, not installed'
 echo x >"$D/approved/moss.png"; run 1 moss; said 'not on this machine'; rm "$D/approved/moss.png"; run 1 moss; said 'not on this machine'
 run 2 nothing; said 'there is no recipe "nothing"'
 echo "approved: ok"

@@ -5,7 +5,7 @@
 /// the machine that drew it, in `approved/` of kiln's own folder: another card may draw other pixels.
 namespace kiln
 
-pub const APPROVED_USAGE: str = "kiln approved [RECIPE...]\nkiln approved --accept ID\n    Draws the approved picture of each recipe again and compares it with the approved one. Exit code 0: all of them\n    hold. 1: look at one, or one could not be checked. A recipe without an approved picture draws the first one.\n    --accept makes the picture ID, which kiln approved drew, the approved one of its recipe."
+pub const APPROVED_USAGE: str = "kiln approved [RECIPE...]\nkiln approved --accept ID\n    Draws the approved picture of each recipe again and compares it with the approved one. A recipe\n    whose models are not installed is skipped. Exit code 0: at least one was checked, and all that were checked hold.\n    1: look at one, or nothing could be checked. A recipe without an approved picture draws the first one.\n    --accept makes the picture ID, which kiln approved drew, the approved one of its recipe."
 
 /// Never change these: an approved picture is comparable only with the same prompt and seed. Hands, a face,
 /// cloth, a smooth glaze and round fruit are where a wrong model shows first.
@@ -55,28 +55,30 @@ priv fn accept(dir: str, p: Parsed, id: str) -> u8 needs { Tool, Engine } {
     0
 }
 
-/// Draws one recipe's picture and says how it lies to the approved one. True when it holds.
-priv fn check_one(dir: str, p: Parsed, tune: Tune, name: str) -> bool needs { Tool, Engine } {
+enum Check { Holds, Look, Skipped }
+
+/// Draws one recipe's picture and says how it lies to the approved one.
+priv fn check_one(dir: str, p: Parsed, tune: Tune, name: str) -> Check needs { Tool, Engine } {
     let record = read_or_empty(approved_file(name)).replace("\n", "")
     let kept = "$dir/approved/$name.png"
-    let recipe: Recipe = match load_recipe(dir, name) { .Ok(r) => r, .Err(why) => { print("$name: not checked, $why"); return false } }
-    let job: Job = match approved_job(dir, p, name) { .Ok(j) => j, .Err(why) => { print("$name: not checked, $why"); return false } }
-    let paths: ModelPaths = match resolve_paths(places(dir), recipe, job) { .Ok(x) => x, .Err(why) => { print("$name: not checked, $why"); return false } }
+    let recipe: Recipe = match load_recipe(dir, name) { .Ok(r) => r, .Err(why) => { print("$name: not checked, $why"); return .Look } }
+    let job: Job = match approved_job(dir, p, name) { .Ok(j) => j, .Err(why) => { print("$name: not checked, $why"); return .Look } }
+    let paths: ModelPaths = match resolve_paths(places(dir), recipe, job) { .Ok(x) => x, .Err(_) => { print("$name: skipped, not installed"); return .Skipped } }
     if !record.is_empty() {
-        if !exists(kept) || !record.starts_with("{\"sha256\":\"${sha_of(dir, kept)}\"") { print("$name: not checked, the approved picture is not on this machine: $kept"); return false }
-        let was: Job = match job_text(job_in(record)) { .Ok(x) => x.0.clone(), .Err(why) => { print("$name: not checked, $why"); return false } }
+        if !exists(kept) || !record.starts_with("{\"sha256\":\"${sha_of(dir, kept)}\"") { print("$name: not checked, the approved picture is not on this machine: $kept"); return .Look }
+        let was: Job = match job_text(job_in(record)) { .Ok(x) => x.0.clone(), .Err(why) => { print("$name: not checked, $why"); return .Look } }
         if settings(was) != settings(job) { say("changed since $name was approved: the settings of the recipe") }
         for c in changes(dir, record, recipe, job, paths, tune) { say("changed since $name was approved: $c") }
     }
     let id = "approved-$name-${now_ms()}"
     job.id = id.clone()
-    if draw_jobs(dir, p, job, tune, id) != 0 { print("$name: not checked, the picture failed"); return false }
-    if record.is_empty() { print("$name: nothing is approved yet. If this picture is right: kiln approved --accept $id"); return false }
-    let .Some(far) = worst_spot(kept, "$dir/out/$id.png") else { print("$name: look at it, the pictures could not be compared. Approved is $kept"); return false }
-    if far == 0.0 { print("$name: holds, pixel for pixel"); return true }
-    if far <= SPOT_LIMIT { print("$name: holds; other pixels, but the worst spot differs by only $far, and the limit is $SPOT_LIMIT"); return true }
+    if draw_jobs(dir, p, job, tune, id) != 0 { print("$name: not checked, the picture failed"); return .Look }
+    if record.is_empty() { print("$name: nothing is approved yet. If this picture is right: kiln approved --accept $id"); return .Look }
+    let .Some(far) = worst_spot(kept, "$dir/out/$id.png") else { print("$name: look at it, the pictures could not be compared. Approved is $kept"); return .Look }
+    if far == 0.0 { print("$name: holds, pixel for pixel"); return .Holds }
+    if far <= SPOT_LIMIT { print("$name: holds; other pixels, but the worst spot differs by only $far, and the limit is $SPOT_LIMIT"); return .Holds }
     print("$name: look at it; the worst spot differs by $far, and the limit is $SPOT_LIMIT. Approved is $kept. If the new one is right: kiln approved --accept $id")
-    false
+    .Look
 }
 
 pub fn approved_verb(dir: str, p: Parsed) -> u8 needs { Tool, Engine } {
@@ -88,9 +90,12 @@ pub fn approved_verb(dir: str, p: Parsed) -> u8 needs { Tool, Engine } {
     let tune: Tune = match tune_now() { .Ok(t) => t, .Err(why) => { say(why); return 2 } }
     let known = recipe_names(dir)
     for name in p.words { if !known.contains(name) { say("there is no recipe \"$name\""); return 2 } }
-    let all: bool = true
-    for name in if p.words.is_empty() { known } else { p.words } { if !check_one(dir, p, tune, name) { all = false } }
-    if all { 0 } else { 1 }
+    let held: u64 = 0
+    let look: bool = false
+    for name in if p.words.is_empty() { known } else { p.words } {
+        match check_one(dir, p, tune, name) { .Holds => { held += 1 }, .Look => { look = true }, .Skipped => {} }
+    }
+    if held > 0 && !look { 0 } else { 1 }
 }
 
 test "the repository's row keeps settings and hashes, and no path" {

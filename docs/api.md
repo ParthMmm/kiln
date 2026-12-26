@@ -137,7 +137,8 @@ An approved picture is one for each recipe that a person looked at and found rig
 - The limit is on the worst of 16 by 24 parts of the picture: 0.004 of full brightness. The reason is beside `SPOT_LIMIT` in `kiln/bench.blood`.
 - A recipe without an approved picture draws the first one. Look at it, then `kiln approved --accept ID`.
 - The settings and hashes are in `approved/RECIPE.json` of the repository. The picture is on the machine that drew it, in `approved/` of kiln's own folder, because another card may draw other pixels. Approve your own there.
-- Exit code 0: every recipe asked for holds. 1: look at one, or one could not be checked. 2: the request was wrong.
+- A recipe whose models are not installed is skipped.
+- Exit code 0: at least one recipe was checked, and all that were checked hold. 1: look at one, one could not be compared, or all were skipped. 2: the request was wrong.
 
 ## Making a picture larger
 
