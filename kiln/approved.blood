@@ -1,0 +1,108 @@
+/// `kiln approved`: one picture for each recipe that a person looked at and found right, drawn again and compared.
+/// Run it after a change of the engine, a model, a recipe or Blood.
+///
+/// The repository holds each picture's settings and hashes in `approved/RECIPE.json`. The picture itself stays on
+/// the machine that drew it, in `approved/` of kiln's own folder: another card may draw other pixels.
+namespace kiln
+
+pub const APPROVED_USAGE: str = "kiln approved [RECIPE...]\nkiln approved --accept ID\n    Draws the approved picture of each recipe again and compares it with the approved one. Exit code 0: all of them\n    hold. 1: look at one, or one could not be checked. A recipe without an approved picture draws the first one.\n    --accept makes the picture ID, which kiln approved drew, the approved one of its recipe."
+
+/// Never change these: an approved picture is comparable only with the same prompt and seed. Hands, a face,
+/// cloth, a smooth glaze and round fruit are where a wrong model shows first.
+const APPROVED_PROMPT: str = "A potter in her fifties in a linen apron holds a blue enamel teapot beside three oranges on a stone shelf, window light, 50mm photo."
+const APPROVED_SEED: u64 = 41
+
+/// The job of a recipe's approved picture, with the recipe's own settings of today.
+priv fn approved_job(dir: str, p: Parsed, recipe: str) -> Result<Job, str> needs { Tool, Engine } {
+    let job = default_job()
+    job.prompt = APPROVED_PROMPT.clone()
+    job.recipe = recipe.clone()
+    job.priority = "batch"
+    job_with_flags(dir, p, job, JobSet {}, APPROVED_SEED)
+}
+
+priv fn approved_file(recipe: str) -> str needs { std.sys.Env, std.sys.Process } { "${kiln_home()}/approved/$recipe.json" }
+
+/// What the repository keeps of a ledger row: no path and no name of this machine.
+pub fn approved_row(row: str, job: Job, sha256: str) -> str {
+    let read: Option<std.json.Value> = try { .Some(std.json.Value.parse(row)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(all) = read else { return "" }
+    let .Some(facts) = all.get_view("facts") else { return "" }
+    let after = (row.split_once("\"files\":[") ?? std.text.Pair { before: "", after: "" }).after
+    let files = (after.split_once("]") ?? std.text.Pair { before: "", after: "" }).before
+    let made: Vec<str> = []
+    for key in ["kiln", "engine", "loraMode"] { made.push("\"$key\":${std.json.encode(text_in(facts, key))}") }
+    "{\"sha256\":\"$sha256\",\n\"facts\":{${std.text.join(made, ",")},\"shift\":${number_after(row, "\"shift\":")},\"files\":[\n${files.replace("},{", "},\n{")}]},\n\"job\":${settings(job)},\n\"created\":${std.json.encode(text_in(all, "created"))}}\n"
+}
+
+/// Makes a drawn picture the approved one of its recipe.
+priv fn accept(dir: str, p: Parsed, id: str) -> u8 needs { Tool, Engine } {
+    let row = match row_of(dir, id) { .Ok(x) => x, .Err(why) => { say(why); return 2 } }
+    let job: Job = match job_text(job_in(row)) { .Ok(x) => x.0.clone(), .Err(why) => { say("the settings of $id cannot be read: $why"); return 2 } }
+    let wanted: Job = match approved_job(dir, p, job.recipe) { .Ok(j) => j, .Err(why) => { say(why); return 2 } }
+    if settings(job) != settings(wanted) { say("$id was not drawn by kiln approved, or the recipe ${job.recipe} has changed since"); return 2 }
+    let picture: Vec<u8> = std.sys.Fs.read("$dir/out/$id.png") ?? []
+    if picture.is_empty() { say("the picture $id is gone"); return 2 }
+    let kept = "$dir/approved/${job.recipe}.png"
+    let record = approved_file(job.recipe)
+    try {
+        std.sys.Fs.make_dir_all("$dir/approved")?
+        std.sys.Fs.make_dir_all("${kiln_home()}/approved")?
+        std.sys.Fs.write(kept, picture)?
+        std.sys.Fs.write_atomic(record, approved_row(row, job, sha_of(dir, kept)))?
+    } catch { std.sys.IoError { .. } => { say("cannot write $kept and $record"); return 1 } }
+    print("${job.recipe}: approved. The picture is $kept, its settings and hashes are $record")
+    0
+}
+
+/// Draws one recipe's picture and says how it lies to the approved one. True when it holds.
+priv fn check_one(dir: str, p: Parsed, tune: Tune, name: str) -> bool needs { Tool, Engine } {
+    let record = read_or_empty(approved_file(name)).replace("\n", "")
+    let kept = "$dir/approved/$name.png"
+    let recipe: Recipe = match load_recipe(dir, name) { .Ok(r) => r, .Err(why) => { print("$name: not checked, $why"); return false } }
+    let job: Job = match approved_job(dir, p, name) { .Ok(j) => j, .Err(why) => { print("$name: not checked, $why"); return false } }
+    let paths: ModelPaths = match resolve_paths(places(dir), recipe, job) { .Ok(x) => x, .Err(why) => { print("$name: not checked, $why"); return false } }
+    if !record.is_empty() {
+        if !exists(kept) || !record.starts_with("{\"sha256\":\"${sha_of(dir, kept)}\"") { print("$name: not checked, the approved picture is not on this machine: $kept"); return false }
+        let was: Job = match job_text(job_in(record)) { .Ok(x) => x.0.clone(), .Err(why) => { print("$name: not checked, $why"); return false } }
+        if settings(was) != settings(job) { say("changed since $name was approved: the settings of the recipe") }
+        for c in changes(dir, record, recipe, job, paths, tune) { say("changed since $name was approved: $c") }
+    }
+    let id = "approved-$name-${now_ms()}"
+    job.id = id.clone()
+    if draw_jobs(dir, p, job, tune, id) != 0 { print("$name: not checked, the picture failed"); return false }
+    if record.is_empty() { print("$name: nothing is approved yet. If this picture is right: kiln approved --accept $id"); return false }
+    let .Some(far) = worst_spot(kept, "$dir/out/$id.png") else { print("$name: look at it, the pictures could not be compared. Approved is $kept"); return false }
+    if far == 0.0 { print("$name: holds, pixel for pixel"); return true }
+    if far <= SPOT_LIMIT { print("$name: holds; other pixels, but the worst spot differs by only $far, and the limit is $SPOT_LIMIT"); return true }
+    print("$name: look at it; the worst spot differs by $far, and the limit is $SPOT_LIMIT. Approved is $kept. If the new one is right: kiln approved --accept $id")
+    false
+}
+
+pub fn approved_verb(dir: str, p: Parsed) -> u8 needs { Tool, Engine } {
+    Engine.catch_end()
+    if one(p, "--accept") is .Some(word) {
+        if !p.words.is_empty() { say("--accept takes one picture and no recipe"); return 2 }
+        return accept(dir, p, id_in(word))
+    }
+    let tune: Tune = match tune_now() { .Ok(t) => t, .Err(why) => { say(why); return 2 } }
+    let known = recipe_names(dir)
+    for name in p.words { if !known.contains(name) { say("there is no recipe \"$name\""); return 2 } }
+    let all: bool = true
+    for name in if p.words.is_empty() { known } else { p.words } { if !check_one(dir, p, tune, name) { all = false } }
+    if all { 0 } else { 1 }
+}
+
+test "the repository's row keeps settings and hashes, and no path" {
+    let j = default_job()
+    j.id = "a"
+    j.prompt = "x\",\"files\":[1]"
+    j.why = "secret"
+    let row = "{\"event\":\"done\",\"id\":\"a\",\"file\":\"/home/me/a.png\",\"facts\":{\"kiln\":\"0.4.1\",\"engine\":\"e\",\"files\":[{\"role\":\"base\",\"name\":\"b\",\"sha256\":\"1\"},{\"role\":\"vae\",\"name\":\"v\",\"sha256\":\"2\"}],\"loraMode\":\"merge\",\"shift\":5.0},\"job\":${job_to_json(j)},\"created\":\"2026-12-25T00:00:00Z\"}"
+    let kept = approved_row(row, j, "f0")
+    assert !kept.contains("/home/me") && !kept.contains("secret")
+    let flat = kept.replace("\n", "")
+    assert flat.starts_with("{\"sha256\":\"f0\",\"facts\":{\"kiln\":\"0.4.1\",\"engine\":\"e\",") && flat.ends_with(",\"created\":\"2026-12-25T00:00:00Z\"}")
+    assert flat.contains("{\"role\":\"vae\",\"name\":\"v\",\"sha256\":\"2\"}]}")
+    assert match job_text(job_in(flat)) { .Ok(got) => got.0.prompt == j.prompt, .Err(_) => false }
+}

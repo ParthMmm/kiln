@@ -1,0 +1,9 @@
+{"sha256":"cbb2fcf6558d8035ea76a607192934cf51af0c242b08486e281c5a2e4cfe548b",
+"facts":{"kiln":"0.4.1","engine":"stable-diffusion.cpp addada6 + kiln patch 8c6a94e29649","loraMode":"merge","shift":5.0,"files":[
+{"role":"base","name":"moss_image_sft_int8_convrot.safetensors","sha256":"b4d1475bc7eeffd7b809e82ea13a1fba1fb85c4e18365af3813722faa5c0fe4f"},
+{"role":"textEncoder","name":"qwen3.5_9b_w4a8_gptq.safetensors","sha256":"4cc6a1543ad2061806da46f35f90cadb4801dcba246c44782cf42ec0feb6407c"},
+{"role":"vae","name":"flux2-vae.safetensors","sha256":"868fe7b343cc8f3a19dbcfcafbc3d5f888802be3f89bd81b65b3621a066ce8f3"},
+{"role":"tokenizer","name":"moss_image_tokenizer.json","sha256":"06b9509352d2af50381ab2247e083b80d32d5c0aba91c272ca9ff729b6a0e523"},
+{"role":"upscaler","name":"2xNomosUni_span_merged.safetensors","sha256":"c57df75bb8106eafd71a8b0816e10422c31571bd65109db76e1f89d154edf2bb"}]},
+"job":{"id":"","prompt":"A potter in her fifties in a linen apron holds a blue enamel teapot beside three oranges on a stone shelf, window light, 50mm photo.","negative":"","recipe":"moss","base":"moss_image_sft_int8_convrot.safetensors","textEncoder":"qwen3.5_9b_w4a8_gptq.safetensors","vae":"flux2-vae.safetensors","width":832,"height":1216,"steps":25,"cfg":2.0,"steadyCfg":false,"cache":0.8,"image":"","strength":0.6,"mask":"","edit":"","sampler":"er_sde","scheduler":"discrete","seed":41,"loras":[],"refine":false,"refineFace":false,"upscale":true,"takes":1,"priority":"normal","warm":"","embed":false,"private":false,"why":"","preview":false},
+"created":"2026-12-26T04:31:35.612702046Z"}

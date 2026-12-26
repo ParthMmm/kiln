@@ -27,6 +27,7 @@ kiln setup [RECIPE]            download and verify what a recipe needs
 kiln doctor [RECIPE] [--json]  what is missing on this machine, and the command that fixes it
 kiln recipes [NAME] [--json]   the recipes, or one in full
 kiln feedback                  write down a problem without prompts or file names; prints where the report is kept
+kiln approved [RECIPE...]      draw each recipe's approved picture again and compare it; --accept ID approves one
 kiln bench                     compare two settings, for people who work on kiln
 kiln help [VERB], kiln --version
 ```
@@ -127,6 +128,16 @@ The paths of `image` and `mask` are private in the same way as the prompt. A mis
 - `priority`, `warm`, `why` and `preview` belong to the request and not to the picture, so they start from their defaults.
 - With `--json`, the first event is `{"event":"again","of":"a1","sameSettings":true,"changed":["..."]}`. The events of `draw` follow.
 - A private picture leaves no settings behind, so it cannot be made again. Pictures from before 0.4 and those of `kiln run` and `kiln upscale` are refused too. These are errors with exit code 2.
+
+## Approved pictures
+
+An approved picture is one for each recipe that a person looked at and found right. `kiln approved` draws it again with the same prompt and seed and the recipe's settings of today, and compares. Run it before and after a change of the engine, a model, a recipe or Blood.
+
+- It names what has changed since the approval, then says for each recipe that the picture holds pixel for pixel, that it holds within the limit, or to look at it.
+- The limit is on the worst of 16 by 24 parts of the picture: 0.004 of full brightness. The reason is beside `SPOT_LIMIT` in `kiln/bench.blood`.
+- A recipe without an approved picture draws the first one. Look at it, then `kiln approved --accept ID`.
+- The settings and hashes are in `approved/RECIPE.json` of the repository. The picture is on the machine that drew it, in `approved/` of kiln's own folder, because another card may draw other pixels. Approve your own there.
+- Exit code 0: every recipe asked for holds. 1: look at one, or one could not be checked. 2: the request was wrong.
 
 ## Making a picture larger
 

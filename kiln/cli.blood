@@ -11,7 +11,7 @@ priv fn opt(name: str, value: bool, many: bool, job: bool) -> Opt { Opt { name: 
 
 /// Every verb this build knows, internal ones included.
 pub fn is_verb(verb: str) -> bool {
-    for v in ["draw", "again", "run", "upscale", "wait", "status", "stop", "warm", "sheet", "setup", "doctor", "recipes", "feedback", "bench", "help", "ready", "work", "join"] {
+    for v in ["draw", "again", "run", "upscale", "wait", "status", "stop", "warm", "sheet", "setup", "doctor", "recipes", "feedback", "approved", "bench", "help", "ready", "work", "join"] {
         if verb == v { return true }
     }
     false
@@ -19,7 +19,7 @@ pub fn is_verb(verb: str) -> bool {
 
 /// The verbs `kiln help` names.
 pub fn help_verbs() -> Vec<str> {
-    let out: Vec<str> = ["draw", "again", "run", "upscale", "wait", "status", "stop", "warm", "sheet", "setup", "doctor", "recipes", "feedback", "bench", "help"]
+    let out: Vec<str> = ["draw", "again", "run", "upscale", "wait", "status", "stop", "warm", "sheet", "setup", "doctor", "recipes", "feedback", "approved", "bench", "help"]
     out
 }
 
@@ -80,6 +80,7 @@ fn options_of(verb: str) -> Vec<Opt> {
     if verb == "bench" {
         return [opt("--dir", true, false, false), opt("--name", true, false, false), opt("--candidate", true, false, false), opt("--control", true, false, false), opt("--pairs", true, false, false), opt("--anyway", false, false, false)]
     }
+    if verb == "approved" { return [opt("--dir", true, false, false), opt("--accept", true, false, false)] }
     if verb == "help" { return [opt("--dir", true, false, false)] }
     if verb == "ready" || verb == "work" || verb == "join" { return [opt("--dir", true, false, false)] }
     []

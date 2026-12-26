@@ -20,6 +20,7 @@ kiln draws pictures on the local NVIDIA card: a command line program in Blood, a
 - `docs/api.md` is the contract. Change it in the same commit as the behaviour.
 - While you work, run `scripts/blood.sh` and the `scripts/test-NAME.sh` that covers your change. At the end, run `scripts/test.sh` once: it builds, runs every test and exits 0 only if all passed. It needs no graphics card. A test that fails only sometimes has a cause to find; a second run that passes proves nothing.
 - The tests use a stand-in engine that draws nothing. After a change to what is drawn or how jobs run, also draw a real picture and look at it. `--dir` with a folder of your own, whose `engine` links to `~/.local/share/kiln/engine`, keeps it out of the user's pictures and queue; set `KILN_MODELS` to the user's model folder.
+- After a change of the engine, a recipe, a model file or Blood, run `kiln approved`. Only a person who looked at the picture runs `kiln approved --accept`.
 - Prompts, picture paths and LoRA names stay out of labels, logs and error messages, because other programs can read those.
 - Blood is young and changes often. This code is for 0.0.22; try a newer version in a change of its own.
 
@@ -29,7 +30,7 @@ kiln draws pictures on the local NVIDIA card: a command line program in Blood, a
 | `kiln/cli.blood` | every option, once |
 | `kiln/job.blood` | the job format, events and results |
 | `kiln/recipe.blood`, `kiln/recipes.blood` | the script for each model family; recipe files |
-| `kiln/again.blood`, `kiln/run.blood`, `kiln/upscale.blood`, `kiln/sheet.blood`, `kiln/setup.blood` | one verb each |
+| `kiln/again.blood`, `kiln/approved.blood`, `kiln/run.blood`, `kiln/upscale.blood`, `kiln/sheet.blood`, `kiln/setup.blood` | one verb each |
 | `kiln/engine.c` | the bridge to the engine, and which files a script may touch |
 | `kiln/start.sh` | starts one worker and holds the lock on the card |
 | `engine/sdcpp.patch`, `scripts/build-engine.sh` | the engine; see `docs/engine.md` |

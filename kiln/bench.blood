@@ -22,6 +22,11 @@ const STAGES: [str; 6] = ["load", "encode", "draw", "decode", "upscale", "save"]
 const LEAST_GAIN: f64 = 0.02
 /// Half a minute for the card to come back after a round.
 const CARD_LOOKS: u64 = 60
+/// How far the worst spot of two pictures may lie apart, 0 to 1. Measured on 2026-12-25 with MOSS on an RTX 5070 Ti:
+/// the same settings differ by 0, two older engines by 0.0005, and the smallest changes of a setting by 0.040
+/// (steady cfg) and 0.068 (24 steps, not 25). The limit is 8 times the engines and a tenth of the smallest change.
+/// The mean over the whole picture hides such a change: `eyes` calls 24 steps "close".
+pub const SPOT_LIMIT: f64 = 0.004
 
 struct Round { side: str, cold: f64, warm: Vec<f64>, stages: Vec<f64>, held_mib: u64, file_mib: u64, vram_mib: u64, pictures: Vec<str> }
 
@@ -168,6 +173,13 @@ priv fn round(root: str, side: str, spec: str, n: u64) -> Result<Round, str> nee
     .Ok(move r)
 }
 
+/// The largest mean difference in any of 16 by 24 parts of two pictures, 0 to 1, or `.None` when they cannot be compared.
+pub fn worst_spot(old: str, new: str) -> Option<f64> needs { Tool } {
+    let sizes = output_of(["magick", "identify", "-format", "%wx%h\n", old.clone(), new.clone()]).lines()
+    if sizes.len() != 2 || sizes[0] != sizes[1] { return .None }
+    decimal(output_of(["magick", old.clone(), new.clone(), "-compose", "difference", "-composite", "-colorspace", "gray", "-scale", "16x24!", "-format", "%[fx:maxima]", "info:"]).trim())
+}
+
 /// How far the candidate's pictures lie from the control's: "same", "close", or "look" for a person.
 priv fn compare(control: Round, candidate: Round) -> (str, str) needs { Tool } {
     let eyes = env_or("KILN_EYES", "eyes")
@@ -175,7 +187,13 @@ priv fn compare(control: Round, candidate: Round) -> (str, str) needs { Tool } {
     let worst: str = "same"
     for i in 0..control.pictures.len() {
         let said = output_of([eyes.clone(), "compare", control.pictures[i].clone(), candidate.pictures[i].clone()])
-        if !said.contains("\"ok\":true") { return ("look", "[]") }
+        if !said.contains("\"ok\":true") {
+            // Without that program the worst spot decides.
+            let .Some(far) = worst_spot(control.pictures[i], candidate.pictures[i]) else { return ("look", "[]") }
+            rows.push("{\"spot\":$far}")
+            if far > SPOT_LIMIT { worst = "look" } else if far > 0.0 && worst == "same" { worst = "close" }
+            continue
+        }
         let ssim = number_after(said, "\"ssim\":")
         let delta = number_after(said, "\"mean_delta_e\":")
         rows.push("{\"ssim\":$ssim,\"deltaE\":$delta}")
