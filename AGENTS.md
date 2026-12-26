@@ -22,7 +22,7 @@ kiln draws pictures on the local NVIDIA card: a command line program in Blood, a
 - The tests use a stand-in engine that draws nothing. After a change to what is drawn or how jobs run, also draw a real picture and look at it. `--dir` with a folder of your own, whose `engine` links to `~/.local/share/kiln/engine`, keeps it out of the user's pictures and queue; set `KILN_MODELS` to the user's model folder.
 - After a change of the engine, a recipe, a model file or Blood, run `kiln approved`. Only a person who looked at the picture runs `kiln approved --accept`.
 - Prompts, picture paths and LoRA names stay out of labels, logs and error messages, because other programs can read those.
-- Blood is young and changes often. This code is for 0.0.22; try a newer version in a change of its own.
+- Blood is young and changes often. This code is for 0.0.23; try a newer version in a change of its own.
 
 | File | What it holds |
 |---|---|
