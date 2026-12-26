@@ -206,7 +206,7 @@ env -u XDG_RUNTIME_DIR PATH="/usr/bin:/bin" KILN_DIR="$d/folder3" timeout 8 sh "
 # 5. blood.sh finds a compiler or says what to install.
 if env -i PATH="/usr/bin:/bin" HOME="$d/noblood" sh "$here/scripts/blood.sh" >"$d/b.out" 2>"$d/b.err"; then fail "blood.sh without blood"; fi
 grep -F 'https://github.com/anomalyco/blood' "$d/b.err" >/dev/null || fail "blood.sh URL"
-grep -F '0.0.22' "$d/b.err" >/dev/null || fail "blood.sh version"
+grep -F '0.0.23' "$d/b.err" >/dev/null || fail "blood.sh version"
 
 # 6. A sheet label that starts with @ stays text, never reads a file.
 models "$d/sheet/models"; mkdir -p "$d/sheet/data/engine" "$d/sheet/home/kiln"
