@@ -1,0 +1,188 @@
+/// `kiln again`: a picture made again from its row in the ledger, and what has changed on this machine since.
+///
+/// Measured on 2026-12-25 with MOSS on an RTX 5070 Ti: the same settings, files and engine gave the same pixels
+/// with cold and warm models and after another picture. So a picture that comes back different has a cause, and
+/// `changes` names those that the ledger can tell.
+namespace kiln
+
+pub const AGAIN_USAGE: str = "kiln again ID [options of draw]\n    ID is the id of a picture, or its path. Without options it is made again with the same settings, and compared with\n    the old picture where that still exists. The same settings, files and engine give the same pixels on one machine.\n    An option replaces that setting, for a variation: --seed 8, --takes 4, --steps 30. --lora replaces all LoRAs.\n    A private picture leaves no settings behind, so it cannot be made again."
+
+/// The id in what the caller typed: an id, or the path of a picture.
+pub fn id_in(word: str) -> str {
+    let parts = word.split("/")
+    let last = parts[parts.len() - 1].clone()
+    if last.ends_with(".png") { last[0..last.len() - 4].clone() } else { last }
+}
+
+/// The row of the picture `id`, or why there is none.
+pub fn row_of(dir: str, id: str) -> Result<str, str> needs { std.sys.Fs } {
+    let name = std.json.encode(id)
+    let found: str = ""
+    let old: bool = false
+    for line in read_or_empty("$dir/ledger.jsonl").lines() {
+        if !line.contains("\"id\":$name") { continue }
+        // An id is free again after a failure, so the picture counts, wherever its row is.
+        if line.starts_with("{\"event\":\"done\",\"id\":$name,") { found = line.clone() }
+        if line.starts_with("{\"type\":") { old = true }
+    }
+    if !found.is_empty() { return .Ok(found) }
+    if old { return .Err("the picture $id is from before kiln 0.4, and its row does not say which engine and model files made it") }
+    if exists("$dir/out/$id.png") { return .Err("the picture $id is here, but not in the ledger. A private picture leaves no settings behind, so it cannot be made again") }
+    .Err("the ledger has no picture $id. A private picture is never in it")
+}
+
+/// The job in a row. Quotes inside a text are escaped, so the marks are found only where kiln wrote them.
+pub fn job_in(row: str) -> str {
+    let after = (row.split_once(",\"job\":") ?? std.text.Pair { before: "", after: "" }).after
+    (after.split_once(",\"created\":\"") ?? std.text.Pair { before: "", after: "" }).before
+}
+
+priv fn text_in(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) { .Some(x) => (x.as_str() ?? "").clone(), .None => "" }
+}
+
+/// Which stored values stay when nothing is said about them. A new recipe brings its own models and settings.
+priv fn kept(j: Job, p: Parsed) -> JobSet {
+    let same = !has(p, "--recipe")
+    let free = j.mask.is_empty() && !has(p, "--mask")
+    JobSet {
+        base: same, text_encoder: same, vae: same, steps: same, cfg: same, cache: same, sampler: same, scheduler: same,
+        width: free, height: free, upscale: free && (j.refine || !has(p, "--refine")), refine_cfg: j.refine && !has(p, "--cfg"),
+    }
+}
+
+/// `j` without what belongs to the request and not to the picture.
+priv fn plain(j: Job) -> Job {
+    let out = j.clone()
+    out.id = ""
+    out.takes = 1
+    out.priority = "normal"
+    out.warm = ""
+    out.why = ""
+    out.preview = false
+    out
+}
+
+/// The settings that decide the pixels.
+priv fn settings(j: Job) -> str {
+    let out = plain(j)
+    out.embed = false
+    out.private = false
+    job_to_json(out)
+}
+
+/// What is different on this machine from when `row` was drawn, for the files and settings that `job` still uses.
+priv fn changes(dir: str, row: str, r: Recipe, job: Job, paths: ModelPaths, tune: Tune) -> Vec<str> needs { Tool } {
+    let out: Vec<str> = []
+    let read: Option<std.json.Value> = try { .Some(std.json.Value.parse(row)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(all) = read else { return out }
+    let .Some(facts) = all.get_view("facts") else { return out }
+    let engine = read_or_empty("${places(dir).engine}/version").trim()
+    let was = text_in(facts, "engine")
+    if was != engine { out.push("the engine: it was $was, now it is $engine") }
+    let kiln_was = text_in(facts, "kiln")
+    if kiln_was != VERSION { out.push("kiln: it was $kiln_was, now it is $VERSION") }
+    for f in files_of(job, paths) {
+        let parts = f.1.split("/")
+        let name = parts[parts.len() - 1].clone()
+        let other: str = ""
+        let i: u64 = 0
+        while facts.get_view("files") is .Some(files) {
+            let .Some(one) = files.at_view(i) else { break }
+            i += 1
+            if text_in(one, "role") != f.0 { continue }
+            if text_in(one, "name") != name { other = text_in(one, "name"); continue }
+            other = ""
+            if text_in(one, "sha256") != sha_of(dir, f.1) { out.push("the ${f.0} $name: the file has other contents now") }
+            break
+        }
+        // The job names its other models itself; these two come from the recipe.
+        if !other.is_empty() && (f.0 == "tokenizer" || f.0 == "upscaler") { out.push("the recipe ${r.name}: its ${f.0} was $other, now it is $name") }
+    }
+    if text_in(all.get_view("job") ?? facts, "recipe") == r.name {
+        let shift = number_after(row, "\"shift\":")
+        if shift != effective_shift(r) { out.push("the recipe ${r.name}: its shift was $shift, now it is ${effective_shift(r)}") }
+    }
+    let mode = text_in(facts, "loraMode")
+    if !job.loras.is_empty() && mode != tune.lora_mode { out.push("the LoRA mode: it was $mode, now it is ${tune.lora_mode}") }
+    let drawn: i64 = try { std.time.parse_rfc3339(text_in(all, "created"))?.ns } catch { std.Malformed { .. } => 0 }
+    for source in [job.image.clone(), job.mask.clone(), job.edit.clone()] {
+        if source.is_empty() || !row.contains(std.json.encode(source)) { continue }
+        let at: i64 = try { stat_of(source)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+        if at > drawn { out.push("$source: the file was changed after the picture was drawn") }
+    }
+    out
+}
+
+/// Whether two pictures have the same pixels, in words.
+priv fn compared(old: str, new: str) -> str needs { Tool } {
+    let a: Vec<u8> = std.sys.Fs.read(old) ?? []
+    let b: Vec<u8> = std.sys.Fs.read(new) ?? []
+    if !a.is_empty() && a == b { return "the same as before, pixel for pixel" }
+    // The recipe and prompt inside a PNG make another file of the same pixels.
+    let said = output_of(["magick", old.clone(), new.clone(), "-metric", "AE", "-compare", "-format", "%[distortion]", "info:"]).trim()
+    match decimal((said.split(" "))[0]) {
+        .Some(n) => if n == 0.0 { "the same as before, pixel for pixel" } else { "not the same as before: other pixels than $old" },
+        .None => "not the same file as before, and the pixels could not be compared",
+    }
+}
+
+pub fn again_verb(dir: str, p: Parsed) -> u8 needs { Tool, Engine } {
+    Engine.catch_end()
+    if p.words.len() != 1 { say("again needs the id of one picture"); return 2 }
+    let id = id_in(p.words[0])
+    let tune: Tune = match tune_now() { .Ok(t) => t, .Err(why) => { say(why); return 2 } }
+    let row = match row_of(dir, id) { .Ok(x) => x, .Err(why) => { say(why); return 2 } }
+    let old: Job = match job_text(job_in(row)) {
+        .Ok(x) => x.0.clone(),
+        .Err(why) => { say("the settings of $id cannot be read: $why"); return 2 },
+    }
+    if !old.script.is_empty() { say("$id was made by kiln run or kiln upscale. again is for the pictures of kiln draw"); return 2 }
+    let now = now_ms()
+    let stem = "$now-${std.sys.Process.pid()}"
+    let job: Job = match job_with_flags(dir, p, plain(old), kept(old, p), now % 1_000_000_007) {
+        .Err(why) => { say(why); return 2 },
+        .Ok(j) => j,
+    }
+    if job.id.is_empty() && job.takes == 1 { job.id = stem.clone() }
+    let recipe: Recipe = match load_recipe(dir, job.recipe) { .Ok(r) => r, .Err(why) => { say(why); return 2 } }
+    let paths: ModelPaths = match resolve_paths(places(dir), recipe, job) { .Ok(x) => x, .Err(why) => { say(why); return 2 } }
+    let changed = changes(dir, row, recipe, job, paths, tune)
+    let same = settings(old) == settings(job)
+    if changed.is_empty() {
+        say(if same { "nothing that the ledger knows has changed since $id" } else { "a variation of $id; apart from your options nothing that the ledger knows has changed" })
+    } else {
+        for c in changed { say("changed since $id: $c") }
+    }
+    if has(p, "--json") { event("{\"event\":\"again\",\"of\":${std.json.encode(id)},\"sameSettings\":$same,\"changed\":${std.json.encode(changed)}}") }
+    let made = "$dir/out/${job.id}.png"
+    let code = draw_jobs(dir, p, job, tune, stem)
+    if code == 0 && same && job.takes == 1 && !has(p, "--detach") {
+        let before = "$dir/out/$id.png"
+        say(if exists(before) { compared(before, made) } else { "the old picture is gone, so there is nothing to compare with" })
+    }
+    code
+}
+
+test "an id is itself or the name of its picture" {
+    assert id_in("179-4") == "179-4" && id_in("/a/out/179-4.png") == "179-4" && id_in("p.png") == "p"
+}
+
+test "the job of a row is found although its texts look like marks" {
+    let j = default_job()
+    j.id = "a"
+    j.prompt = "x\",\"created\":\"y\",\"job\":{"
+    let row = "{\"event\":\"done\",\"id\":\"a\",\"facts\":{},\"job\":${job_to_json(j)},\"created\":\"2026\"}"
+    assert match job_text(job_in(row)) { .Ok(got) => got.0.prompt == j.prompt, .Err(_) => false }
+}
+
+test "settings leave out for whom a picture was drawn" {
+    let a = default_job()
+    let b = default_job()
+    b.id = "b"
+    b.priority = "batch"
+    b.warm = "5m"
+    assert settings(a) == settings(b)
+    b.steps = 24
+    assert settings(a) != settings(b)
+}

@@ -55,6 +55,7 @@ kiln draw "A cactus in a clay pot" --recipe moss --image photo.png --mask cup.pn
 kiln draw "Make the umbrella blue" --recipe flux2-klein-4b --edit photo.png
 kiln sheet "A red fox in snow" --try "film.safetensors=0.2,0.4"
 kiln upscale photo.png --recipe z-image-turbo
+kiln again 1798257179005-984 --seed 8    # an old picture again, here with another seed
 kiln run examples/z-image-txt2img.dgl --set seed=7
 kiln status
 ```

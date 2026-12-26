@@ -15,6 +15,7 @@ The contract for version 0.4, the first public one. Where the code and this file
 ```
 kiln draw PROMPT [options]     draw, wait, print the path of each picture
 kiln draw --json               the job as JSON on standard input, events as JSON lines on standard output
+kiln again ID [options]        make a picture again from the ledger, and say what has changed since
 kiln wait ID...                wait for detached pictures; prints like draw
 kiln status [--json]           what runs, what waits, whether the models are loaded
 kiln stop ID... | --all        end these pictures (an unknown id is an error and stops none), or all of them and the worker
@@ -114,6 +115,18 @@ The paths of `image` and `mask` are private in the same way as the prompt. A mis
 ## Changing a picture with words
 
 `kiln draw "Make the umbrella blue" --edit photo.png --recipe flux2-klein-4b` changes what the prompt asks for and keeps the rest, though not pixel for pixel. The size follows the same rule as `--image`. A recipe whose model cannot edit gives an `Input` error that names the recipes that can. The path of `edit` is private like the prompt.
+
+## Making a picture again
+
+`kiln again ID` draws a picture of `kiln draw` again from its row in the ledger, under a new id. `ID` is the id or the path of the picture.
+
+- The same settings, model files and engine give the same pixels on the same machine. This was measured with MOSS on an RTX 5070 Ti, with cold and warm models and other pictures in between. Another engine or another card gives a picture that looks the same or nearly so, but has other pixels.
+- Before it draws, kiln says on standard error what has changed since: the engine, kiln's version, the contents of a model or LoRA file, the recipe's tokenizer, upscaler or shift, and a start picture that was written later. The ledger does not know the driver or the card.
+- Afterwards it compares the new picture with the old one, if that still exists, and says whether the pixels are the same.
+- An option of `draw` replaces that setting, for a variation: `--seed 8`, `--takes 4`, `--steps 30`. `--lora` replaces all LoRAs. `--recipe` brings the models and settings of the other recipe and keeps the prompt, seed and size. A switch that the picture had, such as `--refine`, cannot be taken back here.
+- `priority`, `warm`, `why` and `preview` belong to the request and not to the picture, so they start from their defaults.
+- With `--json`, the first event is `{"event":"again","of":"a1","sameSettings":true,"changed":["..."]}`. The events of `draw` follow.
+- A private picture leaves no settings behind, so it cannot be made again. Pictures from before 0.4 and those of `kiln run` and `kiln upscale` are refused too. These are errors with exit code 2.
 
 ## Making a picture larger
 

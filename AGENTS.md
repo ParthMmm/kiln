@@ -10,6 +10,7 @@ kiln draws pictures on the local NVIDIA card: a command line program in Blood, a
 4. Open the picture and compare it with what was asked before you report it.
 
 - For several pictures, use `--takes N`, or queue them all with `--detach` and then `kiln wait ID...`. One worker draws them in turn with the models loaded. kiln starts and ends the worker itself; `kiln stop ID` ends one picture. Killing the worker loses the loaded models and the picture it is drawing.
+- `kiln again ID` makes an older picture again, and with options a variation of it. It says what has changed since, and whether the pixels are the same.
 - Exit codes: 0 done, 1 a picture failed, 2 the request was wrong and nothing was queued.
 - Use `--private` when nothing but the picture may stay on disk.
 - For what `draw` cannot do, write a script: `docs/from-comfyui.md`.
@@ -28,7 +29,7 @@ kiln draws pictures on the local NVIDIA card: a command line program in Blood, a
 | `kiln/cli.blood` | every option, once |
 | `kiln/job.blood` | the job format, events and results |
 | `kiln/recipe.blood`, `kiln/recipes.blood` | the script for each model family; recipe files |
-| `kiln/run.blood`, `kiln/upscale.blood`, `kiln/sheet.blood`, `kiln/setup.blood` | one verb each |
+| `kiln/again.blood`, `kiln/run.blood`, `kiln/upscale.blood`, `kiln/sheet.blood`, `kiln/setup.blood` | one verb each |
 | `kiln/engine.c` | the bridge to the engine, and which files a script may touch |
 | `kiln/start.sh` | starts one worker and holds the lock on the card |
 | `engine/sdcpp.patch`, `scripts/build-engine.sh` | the engine; see `docs/engine.md` |

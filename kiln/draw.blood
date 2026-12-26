@@ -79,6 +79,12 @@ pub fn draw_verb(dir: str, p: Parsed) -> u8 needs { Tool, Engine } {
         say("draw needs a prompt, or --json for a job on standard input");
         return 2
     }
+    draw_jobs(dir, p, base, tune, stem)
+}
+
+/// Queues the takes of `base`, a checked job, and follows them unless the caller detaches. Pictures without an id get `stem`.
+pub fn draw_jobs(dir: str, p: Parsed, base: Job, tune: Tune, stem: str) -> u8 needs { Tool, Engine } {
+    let as_json = has(p, "--json")
     if base.private && has(p, "--detach") { say("a private picture ends with its caller, so it cannot be detached"); return 2 }
     let explicit = !base.id.is_empty()
     let jobs: Vec<Job> = []

@@ -11,7 +11,7 @@ priv fn opt(name: str, value: bool, many: bool, job: bool) -> Opt { Opt { name: 
 
 /// Every verb this build knows, internal ones included.
 pub fn is_verb(verb: str) -> bool {
-    for v in ["draw", "run", "upscale", "wait", "status", "stop", "warm", "sheet", "setup", "doctor", "recipes", "feedback", "bench", "help", "ready", "work", "join"] {
+    for v in ["draw", "again", "run", "upscale", "wait", "status", "stop", "warm", "sheet", "setup", "doctor", "recipes", "feedback", "bench", "help", "ready", "work", "join"] {
         if verb == v { return true }
     }
     false
@@ -19,12 +19,12 @@ pub fn is_verb(verb: str) -> bool {
 
 /// The verbs `kiln help` names.
 pub fn help_verbs() -> Vec<str> {
-    let out: Vec<str> = ["draw", "run", "upscale", "wait", "status", "stop", "warm", "sheet", "setup", "doctor", "recipes", "feedback", "bench", "help"]
+    let out: Vec<str> = ["draw", "again", "run", "upscale", "wait", "status", "stop", "warm", "sheet", "setup", "doctor", "recipes", "feedback", "bench", "help"]
     out
 }
 
 fn options_of(verb: str) -> Vec<Opt> {
-    if verb == "draw" {
+    if verb == "draw" || verb == "again" {
         let out: Vec<Opt> = [
             opt("--dir", true, false, false), opt("--json", false, false, false), opt("--label", true, false, false), opt("--detach", false, false, false),
             opt("--negative", true, false, true), opt("--recipe", true, false, true), opt("--base", true, false, true), opt("--text-encoder", true, false, true),
@@ -193,8 +193,14 @@ fn need_f64(name: str, v: str) -> Result<f64, str> {
 /// Builds a job from the flags of `draw` or `sheet`, with the words as its prompt.
 pub fn job_from_flags(dir: str, p: Parsed, prompt: str, fallback_seed: u64) -> Result<Job, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, Engine } {
     let job = default_job()
-    let set = JobSet {}
     job.prompt = prompt.clone()
+    job_with_flags(dir, p, job, JobSet {}, fallback_seed)
+}
+
+/// `from` with the flags on top. `known` names the values of `from` that count as given.
+pub fn job_with_flags(dir: str, p: Parsed, from: Job, known: JobSet, fallback_seed: u64) -> Result<Job, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, Engine } {
+    let job = from.clone()
+    let set = known
     if one(p, "--negative") is .Some(v) { job.negative = v }
     if one(p, "--recipe") is .Some(v) { job.recipe = v }
     if one(p, "--base") is .Some(v) { job.base = v; set.base = true }
@@ -220,8 +226,8 @@ pub fn job_from_flags(dir: str, p: Parsed, prompt: str, fallback_seed: u64) -> R
         match need_f64("--strength", v) { .Ok(x) => { job.strength = x; set.strength = true }, .Err(why) => return .Err(why) }
     }
     if one(p, "--mask") is .Some(v) { job.mask = v }
-    job.steady_cfg = has(p, "--steady-cfg")
-    job.refine = has(p, "--refine")
+    if has(p, "--steady-cfg") { job.steady_cfg = true }
+    if has(p, "--refine") { job.refine = true }
     if one(p, "--refine-scale") is .Some(v) {
         match need_f64("--refine-scale", v) { .Ok(x) => { job.refine_scale = x; set.refine_part = true }, .Err(why) => return .Err(why) }
     }
@@ -234,7 +240,7 @@ pub fn job_from_flags(dir: str, p: Parsed, prompt: str, fallback_seed: u64) -> R
     if one(p, "--refine-cfg") is .Some(v) {
         match need_f64("--refine-cfg", v) { .Ok(x) => { job.refine_cfg = x; set.refine_part = true; set.refine_cfg = true }, .Err(why) => return .Err(why) }
     }
-    job.refine_face = has(p, "--refine-face")
+    if has(p, "--refine-face") { job.refine_face = true }
     if one(p, "--face-model") is .Some(v) { job.face_model = v; set.face_part = true }
     if one(p, "--face-strength") is .Some(v) {
         match need_f64("--face-strength", v) { .Ok(x) => { job.face_strength = x; set.face_part = true }, .Err(why) => return .Err(why) }
@@ -258,9 +264,10 @@ pub fn job_from_flags(dir: str, p: Parsed, prompt: str, fallback_seed: u64) -> R
     if has(p, "--upscale") && has(p, "--no-upscale") { return .Err("--upscale and --no-upscale cannot both be given") }
     if has(p, "--upscale") { job.upscale = true; set.upscale = true }
     if has(p, "--no-upscale") { job.upscale = false; set.upscale = true }
-    job.embed = has(p, "--embed")
-    job.private = has(p, "--private")
-    job.preview = has(p, "--preview")
+    if has(p, "--embed") { job.embed = true }
+    if has(p, "--private") { job.private = true }
+    if has(p, "--preview") { job.preview = true }
+    if has(p, "--lora") { job.loras = [] }
     for word in many(p, "--lora") {
         let pair = word.split_once("=") ?? std.text.Pair { before: "", after: "" }
         if pair.before.is_empty() || pair.after.is_empty() { return .Err("--lora is FILE=STRENGTH") }

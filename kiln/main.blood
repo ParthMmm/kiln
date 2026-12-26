@@ -6,6 +6,7 @@ namespace kiln
 const USAGE: str = """
 kiln draw PROMPT [options]          draw, wait, print the path of each picture
 kiln draw --json                    the job as JSON on standard input, events as JSON lines on standard output
+kiln again ID [options]             make a picture again from the ledger, and say what has changed since
 kiln run SCRIPT.dgl [options]       run an engine script, wait, print the path of each file it saves
 kiln upscale PICTURE... [options]   make existing pictures larger, wait, print the path of each picture
 kiln wait ID...                     wait for detached pictures; prints like draw
@@ -773,6 +774,7 @@ priv fn join_verb(dir: str, p: Parsed) -> u8 needs { Tool, JoinC } {
 
 priv fn usage_of(verb: str) -> str {
     if verb == "draw" { return "kiln draw PROMPT [options]\n    --negative TEXT  --recipe NAME  --base FILE  --text-encoder FILE  --vae FILE\n    --width N  --height N  --steps N  --cfg X  --steady-cfg  --cache X  --image FILE  --strength X  --mask FILE  --edit FILE\n    --refine  --refine-scale X  --refine-strength X  --refine-steps N  --refine-cfg X\n    --refine-face  --face-model FILE  --face-strength X  --face-steps N\n    --sampler NAME  --scheduler NAME  --seed N\n    --lora FILE=STRENGTH (again for more)  --upscale  --no-upscale  --takes N  --priority interactive|normal|batch\n    --warm 15m  --embed  --private  --why TEXT  --id ID  --detach  --preview  --json  --dir DIR  --label TEXT\nkiln draw --json   (the job as JSON on standard input, events as JSON lines on standard output)" }
+    if verb == "again" { return AGAIN_USAGE.clone() }
     if verb == "run" { return "kiln run SCRIPT.dgl [options]\n    --set NAME=VALUE (again for more)  --list  --timeout 30m  --priority interactive|normal|batch\n    --warm 15m  --embed  --private  --why TEXT  --id ID  --detach  --preview  --json  --dir DIR  --label TEXT" }
     if verb == "upscale" { return "kiln upscale PICTURE... [options]\n    --recipe NAME  --priority interactive|normal|batch  --private  --detach  --json  --dir DIR" }
     if verb == "wait" { return "kiln wait ID..." }
@@ -815,7 +817,7 @@ pub fn main() -> u8 {
         if verb == "--version" { print(VERSION); return 0 }
         if verb == "--help" { print(USAGE); return 0 }
         if !is_verb(verb) {
-            let names: Vec<str> = ["draw", "run", "upscale", "wait", "status", "stop", "warm", "sheet", "setup", "doctor", "recipes", "feedback", "bench", "help"]
+            let names: Vec<str> = ["draw", "again", "run", "upscale", "wait", "status", "stop", "warm", "sheet", "setup", "doctor", "recipes", "feedback", "bench", "help"]
             say(match nearest(verb, names) { .Some(near) => "unknown command $verb; did you mean $near?", .None => "unknown command $verb" })
             return 2
         }
@@ -825,7 +827,7 @@ pub fn main() -> u8 {
             .Err(why) => { say(why); return 2 },
         }
         let dir = one(p, "--dir") ?? home_dir()
-        if verb == "draw" || verb == "sheet" || verb == "warm" || verb == "work" || verb == "ready" {
+        if verb == "draw" || verb == "again" || verb == "sheet" || verb == "warm" || verb == "work" || verb == "ready" {
             if memory_limit() is .Err(why) { say(why); return 2 }
             if picture_seconds() is .Err(why) { say(why); return 2 }
         }
@@ -833,6 +835,7 @@ pub fn main() -> u8 {
         if verb == "doctor" { return doctor(dir, p) }
         if verb == "recipes" { return recipes(dir, p) }
         if verb == "draw" { return draw_verb(dir, p) }
+        if verb == "again" { return again_verb(dir, p) }
         if verb == "run" { return run_verb(dir, p) }
         if verb == "upscale" { return upscale_verb(dir, p) }
         if verb == "wait" { return wait_verb(dir, p) }
