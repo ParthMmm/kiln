@@ -1,0 +1,45 @@
+namespace spritekiln
+
+pub struct SheetResult { pic: Pic, cols: u32, rows: u32, tile: u32 }
+
+pub fn sheet_op(move frames: Vec<Pic>, cols_opt: u32, tile_opt: u32) -> SheetResult fails { Fail } {
+    let count = frames.len()
+    if count == 0 { fail usage_fail("sheet needs at least one input picture") }
+    let tile = if tile_opt == 0 { 256u32 } else { tile_opt }
+    let cols = if cols_opt == 0 {
+        let side = std.f64.ceil(std.f64.sqrt(count.to_f64())).to_u32()
+        std.num.max(side, 1)
+    } else {
+        std.num.min(cols_opt, count.to_u32())
+    }
+    let rows = (count.to_u32() + cols - 1) / cols
+    let canvas = Pic.blank(cols * tile, rows * tile)
+    for i in 0..canvas.h {
+        for j in 0..canvas.w {
+            canvas.put(j, i, 24, 24, 24, 255)
+        }
+    }
+    let i: u64 = 0
+    while i < count {
+        let f = frames[i]
+        let fitted: Pic = if f.w <= tile && f.h <= tile {
+            Pic { w: f.w, h: f.h, px: f.px.clone() }
+        } else {
+            let (nw, nh) = fit_box(f.w, f.h, tile.to_u64())
+            let copy = Pic { w: f.w, h: f.h, px: f.px.clone() }
+            resize_pic(move copy, nw, nh)?
+        }
+        let col = (i % cols.to_u64()).to_u32()
+        let row = (i / cols.to_u64()).to_u32()
+        let ox = col * tile + (tile - fitted.w) / 2
+        let oy = row * tile + (tile - fitted.h) / 2
+        for fy in 0..fitted.h {
+            for fx in 0..fitted.w {
+                let (r, g, b, a) = fitted.rgba(fx, fy)
+                if a > 0 { canvas.put(ox + fx, oy + fy, r, g, b, a) }
+            }
+        }
+        i += 1
+    }
+    SheetResult { pic: canvas, cols: cols, rows: rows, tile: tile }
+}

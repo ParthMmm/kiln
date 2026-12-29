@@ -1,0 +1,79 @@
+namespace spritekiln
+
+/// Straight RGBA8 pixels, row major from the top left.
+pub struct Pic { w: u32, h: u32, px: Vec<u8> }
+
+pub fn Pic.blank(w: u32, h: u32) -> Pic {
+    Pic { w: w, h: h, px: Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8) }
+}
+
+pub fn Pic.index(p: Pic, x: u32, y: u32) -> u64 {
+    (y.to_u64() * p.w.to_u64() + x.to_u64()) * 4
+}
+
+pub fn Pic.rgba(p: Pic, x: u32, y: u32) -> (u8, u8, u8, u8) {
+    let i = p.index(x, y)
+    (p.px[i], p.px[i + 1], p.px[i + 2], p.px[i + 3])
+}
+
+pub fn Pic.put(mut p: Pic, x: u32, y: u32, r: u8, g: u8, b: u8, a: u8) {
+    let i = p.index(x, y)
+    p.px[i] = r
+    p.px[i + 1] = g
+    p.px[i + 2] = b
+    p.px[i + 3] = a
+}
+
+pub fn load_pic(path: str) -> Pic needs { std.sys.Fs } fails { Fail } {
+    let bytes = read_bytes(path)?
+    let img = try { image.decode(bytes, image.Caps.default())? } catch {
+        err => fail run_fail("cannot decode $path as a picture: $err")
+    }
+    Pic { w: img.w, h: img.h, px: img.pixels }
+}
+
+pub fn encode_png(move p: Pic) -> Vec<u8> fails { Fail } {
+    let img = image.Image { w: p.w, h: p.h, pixels: p.px }
+    try { image.png_encode(img)? } catch { err => fail run_fail("cannot encode PNG: $err") }
+}
+
+pub fn encode_jpg(move p: Pic, quality: u32) -> Vec<u8> fails { Fail } {
+    let img = image.Image { w: p.w, h: p.h, pixels: p.px }
+    let flat = try { image.flatten_rgba(img, 0x1c1c1c)? } catch { err => fail run_fail("cannot flatten: $err") }
+    try { image.jpeg_encode_420(flat, quality)? } catch { err => fail run_fail("cannot encode JPEG: $err") }
+}
+
+/// Saves a picture and answers its PNG (or JPEG) bytes.
+pub fn save_pic(path: str, move p: Pic) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+    let bytes = if path.ends_with(".jpg") || path.ends_with(".jpeg") {
+        encode_jpg(p, 85)?
+    } else {
+        encode_png(p)?
+    }
+    write_bytes(path, bytes)?
+    bytes
+}
+
+pub fn resize_pic(move p: Pic, w: u32, h: u32) -> Pic fails { Fail } {
+    let img = image.Image { w: p.w, h: p.h, pixels: p.px }
+    let out = try { image.resize(img, w, h)? } catch { err => fail run_fail("cannot resize: $err") }
+    Pic { w: out.w, h: out.h, px: out.pixels }
+}
+
+/// Luminance 0..1 weighted by alpha, so transparent ground stays flat.
+pub fn lum_unit(p: Pic, x: i64, y: i64) -> f64 {
+    let cx = std.num.clamp(x, 0i64, p.w.to_i64() - 1).to_u32()
+    let cy = std.num.clamp(y, 0i64, p.h.to_i64() - 1).to_u32()
+    let (r, g, b, a) = p.rgba(cx, cy)
+    let l = 0.299 * r.to_f64() + 0.587 * g.to_f64() + 0.114 * b.to_f64()
+    l / 255.0 * (a.to_f64() / 255.0)
+}
+
+/// Fits `w` by `h` inside a square `box` without upscaling.
+pub fn fit_box(w: u32, h: u32, box: u64) -> (u32, u32) {
+    let longest: u64 = if w >= h { w.to_u64() } else { h.to_u64() }
+    if longest <= box || box == 0 { return (w, h) }
+    let ow: u64 = (w.to_u64() * box + longest / 2) / longest
+    let oh: u64 = (h.to_u64() * box + longest / 2) / longest
+    (std.num.max<u64>(ow, 1).to_u32(), std.num.max<u64>(oh, 1).to_u32())
+}

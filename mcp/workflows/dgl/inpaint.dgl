@@ -1,0 +1,49 @@
+# version: 0.0.0
+# inpaint: paint only where the mask is white; black pixels are preserved by denoise_mask.
+# Validation: mask must have the picture's size; width/height/upscale are not overridden here.
+
+var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
+    model_path = "models/diffusion_models/z_image_turbo-Q4_K.gguf"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
+    text_path = "models/text_encoders/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+    # @input {"type":"model","label":"VAE","category":"vae"}
+    vae_path = "models/vae/ae.safetensors"
+
+    # @input {"type":"image","label":"Picture to edit"}
+    input_path = "input/picture.png"
+    # @input {"type":"image","label":"Mask (white paints, black keeps)"}
+    mask_path = "input/mask.png"
+    # @output {"label":"Output image","compare":"input_path"}
+    output_path = "output/inpaint_%05d.png"
+
+    # @input {"type":"textarea","label":"What the masked area should hold"}
+    prompt = "A cactus in a clay pot on the desk"
+    # @input {"type":"integer","label":"Seed"}
+    seed = 42
+    # @input {"type":"integer","label":"Steps","min":1}
+    steps = 8
+}
+
+fn main() {
+    # The mask is loaded at the picture's size and passed as denoise_mask to sample.
+    model = load_dit(model_path, family = "z_image", params_backend = "cpu")
+    text = load_text_encoder(text_path, family = "z_image", params_backend = "cpu")
+    vae = load_vae(vae_path, family = "z_image", params_backend = "cpu")
+    picture = image::load(input_path)
+    shape = tensor::shape(picture)
+    height = shape[1]
+    width = shape[2]
+    mask = image::load(mask_path)
+    rng = make_rng("cuda", seed = seed)
+    encoded = vae_encode(vae, picture, rng = rng, posterior = "mode")
+    base = vae_to_dit_latents(vae, encoded)
+    condition = encode_prompt(text, prompt, width = width, height = height)
+    predict = predictor(model, condition)
+    sigmas = make_sigmas(predict, latent = base, scheduler = "simple", steps = steps, flow_shift = 3.0)
+    start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    sampled = sample(start, sigmas, predict = predict, method = "res_multistep", rng = rng, denoise_mask = mask)
+    image = vae_decode(vae, dit_to_vae_latents(vae, sampled))
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
+}

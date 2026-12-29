@@ -1,0 +1,31 @@
+{
+  "name": "kiln-mcp",
+  "version": "0.1.0",
+  "description": "Code Mode MCP server for kiln drawing, pure-Blood spritekiln pixel/PBR passes, and the creative studio store",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "kiln-mcp": "./bin/kiln-mcp.ts"
+  },
+  "scripts": {
+    "start": "node bin/kiln-mcp.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "check": "npm run typecheck && npm run docs:check && npm test",
+    "gen:docs": "node scripts/generate-skill-docs.ts",
+    "docs:check": "node scripts/generate-skill-docs.ts --check",
+    "build:native": "sh ../spritekiln/scripts/blood.sh"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/server": "2.6.0",
+    "psychoscript": "0.21.0",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.9.3"
+  },
+  "engines": {
+    "node": ">=24"
+  }
+}

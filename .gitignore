@@ -1,2 +1,5 @@
-bin/
+/bin/
 .blood/
+spritekiln/.blood/
+spritekiln/bin/spritekiln
+mcp/node_modules/

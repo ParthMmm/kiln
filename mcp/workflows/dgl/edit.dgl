@@ -1,0 +1,48 @@
+# version: 0.0.0
+# edit: instruction editing with a model that can edit (flux2-klein-4b), keeping the input as
+# a reference latent. Validation: prompt is the change instruction; keep the scene description.
+
+var {
+    # @input {"type":"model","label":"Diffusion model","category":"diffusion_models"}
+    model_path = "models/diffusion_models/flux-2-klein-4b-Q4_0.gguf"
+    # @input {"type":"model","label":"Text encoder","category":"text_encoders"}
+    text_path = "models/text_encoders/Qwen3-4B-Q4_K_M.gguf"
+    # @input {"type":"model","label":"VAE","category":"vae"}
+    vae_path = "models/vae/flux2-vae.safetensors"
+
+    # @input {"type":"image","label":"Picture to edit"}
+    input_path = "input/photo.png"
+    # @output {"label":"Output image","compare":"input_path"}
+    output_path = "output/edit_%05d.png"
+
+    # @input {"type":"textarea","label":"Edit instruction"}
+    prompt = "Make the umbrella cobalt blue"
+    # @input {"type":"integer","label":"Seed"}
+    seed = 42
+    # @input {"type":"integer","label":"Width"}
+    width = 1024
+    # @input {"type":"integer","label":"Height"}
+    height = 1024
+    # @input {"type":"integer","label":"Steps","min":1}
+    steps = 4
+}
+
+fn main() {
+    # Flux.2 klein edits with the input picture encoded as a reference latent.
+    model = load_dit(model_path, family = "flux2_klein", params_backend = "cpu")
+    text = load_text_encoder(text_path, family = "flux2_klein", params_backend = "cpu")
+    vae = load_vae(vae_path, family = "flux2_klein", params_backend = "cpu")
+    picture = tensor::interpolate(image::load(input_path), size = [width, height], axes = [1, 2])
+    rng = make_rng("cuda", seed = seed)
+    encoded = vae_encode(vae, picture, rng = rng, posterior = "mode")
+    reference = vae_to_dit_latents(vae, encoded)
+    base = tensor::zeros(latent_shape(vae, width = width, height = height))
+    condition = encode_prompt(text, prompt, width = width, height = height)
+    predict = predictor(model, condition, ref_latents = [reference], ref_index_mode = "increase")
+    sigmas = make_sigmas(predict, latent = base, scheduler = "simple", steps = steps, flow_shift = 1.0)
+    start = add_noise(predict, base, tensor::randn_like(base, rng = rng), sigma = sigmas[0])
+    sampled = sample(start, sigmas, predict = predict, method = "euler", rng = rng)
+    image = vae_decode(vae, dit_to_vae_latents(vae, sampled))
+    saved_path = image::save(output_path, image)
+    return {output_path = saved_path}
+}

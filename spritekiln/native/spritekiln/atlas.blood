@@ -1,0 +1,93 @@
+namespace spritekiln
+
+@derive(Copy)
+pub struct Placement { x: u32, y: u32, w: u32, h: u32, src: u64 }
+
+pub struct AtlasResult {
+    pic: Pic,
+    frames: Vec<Placement>,
+    cols: u32,
+    rows: u32,
+}
+
+pub fn atlas_pack(frames: Vec<Pic>, pad: u32, cols_opt: u32) -> AtlasResult fails { Fail } {
+    let count = frames.len()
+    if count == 0 { fail usage_fail("atlas needs at least one input picture") }
+    let placements: Vec<Placement> = []
+    let out_w: u32 = 0
+    let out_h: u32 = 0
+    let cols: u32 = 0
+    let rows: u32 = 0
+    if cols_opt > 0 {
+        cols = std.num.min(cols_opt, count.to_u32())
+        rows = (count.to_u32() + cols - 1) / cols
+        let max_w: u32 = 1
+        let max_h: u32 = 1
+        for f in frames {
+            max_w = std.num.max(max_w, f.w)
+            max_h = std.num.max(max_h, f.h)
+        }
+        out_w = cols * max_w + (cols - 1) * pad
+        out_h = rows * max_h + (rows - 1) * pad
+        let i: u64 = 0
+        while i < count {
+            let col = (i % cols.to_u64()).to_u32()
+            let row = (i / cols.to_u64()).to_u32()
+            let f = frames[i]
+            placements.push(Placement {
+                x: col * (max_w + pad),
+                y: row * (max_h + pad),
+                w: f.w,
+                h: f.h,
+                src: i,
+            })
+            i += 1
+        }
+    } else {
+        let max_w: u32 = 1
+        let area: u64 = 0
+        for f in frames {
+            max_w = std.num.max(max_w, f.w)
+            area += (f.w.to_u64() + pad.to_u64()) * (f.h.to_u64() + pad.to_u64())
+        }
+        let side = std.f64.ceil(std.f64.sqrt(area.to_f64())).to_u32()
+        let rounded = ((side + 15) / 16) * 16
+        let target = std.num.max(max_w, rounded)
+        let x: u32 = 0
+        let y: u32 = 0
+        let row_h: u32 = 0
+        let used_w: u32 = 0
+        let i: u64 = 0
+        while i < count {
+            let f = frames[i]
+            if x > 0 && x + f.w > target {
+                x = 0
+                y += row_h + pad
+                row_h = 0
+            }
+            placements.push(Placement { x: x, y: y, w: f.w, h: f.h, src: i })
+            used_w = std.num.max(used_w, x + f.w)
+            row_h = std.num.max(row_h, f.h)
+            x += f.w + pad
+            i += 1
+        }
+        out_w = used_w
+        out_h = y + row_h
+        cols = count.to_u32()
+        rows = 1
+    }
+    let out = Pic.blank(out_w, out_h)
+    let i: u64 = 0
+    while i < count {
+        let f = frames[i]
+        let pl = placements[i]
+        for fy in 0..f.h {
+            for fx in 0..f.w {
+                let (r, g, b, a) = f.rgba(fx, fy)
+                if a > 0 { out.put(pl.x + fx, pl.y + fy, r, g, b, a) }
+            }
+        }
+        i += 1
+    }
+    AtlasResult { pic: out, frames: placements, cols: cols, rows: rows }
+}

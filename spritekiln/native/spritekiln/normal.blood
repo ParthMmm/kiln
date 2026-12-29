@@ -1,0 +1,58 @@
+namespace spritekiln
+
+fn scharr_grad(hs: [f64], w: u32, h: u32, x: u32, y: u32) -> (f64, f64) {
+    let xm = std.num.clamp(x.to_i64() - 1, 0, w.to_i64() - 1).to_u64()
+    let xp = std.num.clamp(x.to_i64() + 1, 0, w.to_i64() - 1).to_u64()
+    let ym = std.num.clamp(y.to_i64() - 1, 0, h.to_i64() - 1).to_u64()
+    let yp = std.num.clamp(y.to_i64() + 1, 0, h.to_i64() - 1).to_u64()
+    let xc = x.to_u64()
+    let yc = y.to_u64()
+    let wu = w.to_u64()
+    let tl = hs[ym * wu + xm]
+    let tc = hs[ym * wu + xc]
+    let tr = hs[ym * wu + xp]
+    let ml = hs[yc * wu + xm]
+    let mr = hs[yc * wu + xp]
+    let bl = hs[yp * wu + xm]
+    let bc = hs[yp * wu + xc]
+    let br = hs[yp * wu + xp]
+    let gx = 3.0 * (tr - tl) + 10.0 * (mr - ml) + 3.0 * (br - bl)
+    let gy = 3.0 * (bl - tl) + 10.0 * (bc - tc) + 3.0 * (br - tr)
+    (gx / 32.0, gy / 32.0)
+}
+
+pub fn height_field(p: Pic) -> Vec<f64> {
+    let hs: Vec<f64> = Vec.with_capacity(p.w.to_u64() * p.h.to_u64())
+    for y in 0..p.h {
+        for x in 0..p.w {
+            hs.push(lum_unit(p, x.to_i64(), y.to_i64()))
+        }
+    }
+    hs
+}
+
+pub fn normal_from_height(hs: [f64], w: u32, h: u32, strength: f64) -> Pic {
+    let out = Pic.blank(w, h)
+    for y in 0..h {
+        for x in 0..w {
+            let (dx, dy) = scharr_grad(hs, w, h, x, y)
+            let nx = -dx * strength
+            let ny = dy * strength
+            let nz = 1.0
+            let len = std.f64.sqrt(nx * nx + ny * ny + nz * nz)
+            let vx = if len == 0.0 { 0.0 } else { nx / len }
+            let vy = if len == 0.0 { 0.0 } else { ny / len }
+            let vz = if len == 0.0 { 1.0 } else { nz / len }
+            let r = std.f64.round((vx * 0.5 + 0.5) * 255.0).to_u32().to_u8()
+            let g = std.f64.round((vy * 0.5 + 0.5) * 255.0).to_u32().to_u8()
+            let b = std.f64.round((vz * 0.5 + 0.5) * 255.0).to_u32().to_u8()
+            out.put(x, y, r, g, b, 255)
+        }
+    }
+    out
+}
+
+pub fn normal_pic(p: Pic, strength: f64) -> Pic {
+    let hs = height_field(p)
+    normal_from_height(hs, p.w, p.h, strength)
+}

@@ -1,0 +1,55 @@
+namespace spritekiln
+
+pub fn grid_pic(p: Pic, out_w: u32, out_h: u32, mode: str) -> Pic fails { Fail } {
+    if out_w == 0 || out_h == 0 || out_w > p.w || out_h > p.h {
+        fail usage_fail("grid size must be between 1 and the input size (${p.w}x${p.h})")
+    }
+    if mode != "nearest" && mode != "mode" {
+        fail usage_fail("grid mode must be nearest or mode, not $mode")
+    }
+    let out = Pic.blank(out_w, out_h)
+    for oy in 0..out_h {
+        let y0 = (oy.to_u64() * p.h.to_u64()) / out_h.to_u64()
+        let y1 = ((oy.to_u64() + 1) * p.h.to_u64()) / out_h.to_u64()
+        if y1 <= y0 { y1 = y0 + 1 }
+        if y1 > p.h.to_u64() { y1 = p.h.to_u64() }
+        for ox in 0..out_w {
+            let x0 = (ox.to_u64() * p.w.to_u64()) / out_w.to_u64()
+            let x1 = ((ox.to_u64() + 1) * p.w.to_u64()) / out_w.to_u64()
+            if x1 <= x0 { x1 = x0 + 1 }
+            if x1 > p.w.to_u64() { x1 = p.w.to_u64() }
+            if mode == "nearest" {
+                let sx = ((x0 + x1) / 2).to_u32()
+                let sy = ((y0 + y1) / 2).to_u32()
+                let (r, g, b, a) = p.rgba(std.num.min(sx, p.w - 1), std.num.min(sy, p.h - 1))
+                out.put(ox, oy, r, g, b, a)
+            } else {
+                let counts = Map.new<u32, u64>()
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        let (r, g, b, a) = p.rgba(sx.to_u32(), sy.to_u32())
+                        let key = r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16) | (a.to_u32() << 24)
+                        let prev = counts.lookup(key) ?? 0u64
+                        counts.insert(key, prev + 1)
+                    }
+                }
+                let best_n: u64 = 0
+                let best_key: u32 = 0xffff_ffff
+                for kv in counts.entries() {
+                    if kv.1 > best_n || (kv.1 == best_n && kv.0 < best_key) {
+                        best_n = kv.1
+                        best_key = kv.0
+                    }
+                }
+                out.put(
+                    ox, oy,
+                    (best_key & 255).to_u8(),
+                    ((best_key >> 8) & 255).to_u8(),
+                    ((best_key >> 16) & 255).to_u8(),
+                    ((best_key >> 24) & 255).to_u8(),
+                )
+            }
+        }
+    }
+    out
+}

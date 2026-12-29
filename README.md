@@ -80,6 +80,16 @@ Set up kiln, local pictures from the command line
 
 [AGENTS.md](AGENTS.md) tells an agent how to draw with kiln and how to change it.
 
+## For agents: MCP server and spritekiln
+
+- [`mcp/`](mcp/README.md) is a Code Mode MCP server (`execute` and `feedback` tools) over kiln, the creative studio store and the pixel/PBR passes below. It serves the `kiln-codemode` skill.
+- [`spritekiln/`](spritekiln/) is a pure-Blood 0.0.26 pixel and PBR engine (cutout, grid, palette, seamless, normal, atlas, pbr, sheet, thumb) with no GPU or Python. `mcp/` calls it through `sprite.*` and the 14 named workflows.
+
+```sh
+sh spritekiln/scripts/blood.sh       # Blood 0.0.26 check, lint, test, build -> spritekiln/bin/spritekiln
+cd mcp && npm ci && npm run check
+```
+
 ## Licences
 
 kiln is MIT. The models are not part of it: `kiln setup` downloads each from its publisher, and `kiln recipes NAME --json` gives the licence of each file. [NOTICE.md](NOTICE.md) names what kiln contains or builds on.
