@@ -1,0 +1,121 @@
+namespace spritekiln
+
+fn blend_axis_x(p: Pic, blend: f64) -> Pic {
+    let out = Pic.blank(p.w, p.h)
+    let w = p.w.to_u64()
+    let half = w / 2
+    let band_f = blend * w.to_f64() * 0.5
+    let band = if band_f < 1.0 { 1u64 } else { band_f.to_u64() }
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let xj = x.to_u64()
+            let rx = ((xj + half) % w).to_u32()
+            let dist = if xj > half { xj - half } else { half - xj }
+            if dist >= band {
+                let (r, g, b, a) = p.rgba(rx, y)
+                out.put(x, y, r, g, b, a)
+            } else {
+                let u = 1.0 - dist.to_f64() / band.to_f64()
+                let t = u * u * (3.0 - 2.0 * u)
+                let (or, og, ob, oa) = p.rgba(x, y)
+                let (rr, rg, rb, ra) = p.rgba(rx, y)
+                out.put(
+                    x, y,
+                    std.f64.lerp(rr.to_f64(), or.to_f64(), t).to_u32().to_u8(),
+                    std.f64.lerp(rg.to_f64(), og.to_f64(), t).to_u32().to_u8(),
+                    std.f64.lerp(rb.to_f64(), ob.to_f64(), t).to_u32().to_u8(),
+                    std.f64.lerp(ra.to_f64(), oa.to_f64(), t).to_u32().to_u8(),
+                )
+            }
+        }
+    }
+    out
+}
+
+fn blend_axis_y(p: Pic, blend: f64) -> Pic {
+    let out = Pic.blank(p.w, p.h)
+    let h = p.h.to_u64()
+    let half = h / 2
+    let band_f = blend * h.to_f64() * 0.5
+    let band = if band_f < 1.0 { 1u64 } else { band_f.to_u64() }
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let yj = y.to_u64()
+            let ry = ((yj + half) % h).to_u32()
+            let dist = if yj > half { yj - half } else { half - yj }
+            if dist >= band {
+                let (r, g, b, a) = p.rgba(x, ry)
+                out.put(x, y, r, g, b, a)
+            } else {
+                let u = 1.0 - dist.to_f64() / band.to_f64()
+                let t = u * u * (3.0 - 2.0 * u)
+                let (or, og, ob, oa) = p.rgba(x, y)
+                let (rr, rg, rb, ra) = p.rgba(x, ry)
+                out.put(
+                    x, y,
+                    std.f64.lerp(rr.to_f64(), or.to_f64(), t).to_u32().to_u8(),
+                    std.f64.lerp(rg.to_f64(), og.to_f64(), t).to_u32().to_u8(),
+                    std.f64.lerp(rb.to_f64(), ob.to_f64(), t).to_u32().to_u8(),
+                    std.f64.lerp(ra.to_f64(), oa.to_f64(), t).to_u32().to_u8(),
+                )
+            }
+        }
+    }
+    out
+}
+
+pub fn seamless_op(p: Pic, blend: f64) -> Pic fails { Fail } {
+    if blend < 0.0 || blend > 1.0 { fail usage_fail("seamless blend must be between 0 and 1") }
+    if p.w < 2 || p.h < 2 { return Pic.blank(p.w, p.h) } // images this small have no interior to wrap
+    let x = blend_axis_x(p, blend)
+    blend_axis_y(x, blend)
+}
+
+fn step_x(p: Pic, xa: u32, xb: u32) -> u64 {
+    let sum: u64 = 0
+    for y in 0..p.h {
+        let (ar, ag, ab, _) = p.rgba(xa, y)
+        let (br, bg, bb, _) = p.rgba(xb, y)
+        sum += channel_diff(ar, br).to_u64() + channel_diff(ag, bg).to_u64() + channel_diff(ab, bb).to_u64()
+    }
+    sum
+}
+
+fn step_y(p: Pic, ya: u32, yb: u32) -> u64 {
+    let sum: u64 = 0
+    for x in 0..p.w {
+        let (ar, ag, ab, _) = p.rgba(x, ya)
+        let (br, bg, bb, _) = p.rgba(x, yb)
+        sum += channel_diff(ar, br).to_u64() + channel_diff(ag, bg).to_u64() + channel_diff(ab, bb).to_u64()
+    }
+    sum
+}
+
+/// Mean step across the wrap divided by the mean step inside the tile. Near 1 means no seam.
+pub fn seam_ratio_x(p: Pic) -> f64 {
+    if p.w < 2 || p.h == 0 { return 1.0 }
+    let wrap = step_x(p, p.w - 1, 0).to_f64() / p.h.to_f64()
+    let inside_sum: u64 = 0
+    let x: u32 = 0
+    while x + 1 < p.w {
+        inside_sum += step_x(p, x, x + 1)
+        x += 1
+    }
+    let inside = inside_sum.to_f64() / (p.h.to_f64() * (p.w - 1).to_f64())
+    if inside == 0.0 { return if wrap == 0.0 { 1.0 } else { 999.0 } }
+    wrap / inside
+}
+
+pub fn seam_ratio_y(p: Pic) -> f64 {
+    if p.h < 2 || p.w == 0 { return 1.0 }
+    let wrap = step_y(p, p.h - 1, 0).to_f64() / p.w.to_f64()
+    let inside_sum: u64 = 0
+    let y: u32 = 0
+    while y + 1 < p.h {
+        inside_sum += step_y(p, y, y + 1)
+        y += 1
+    }
+    let inside = inside_sum.to_f64() / (p.w.to_f64() * (p.h - 1).to_f64())
+    if inside == 0.0 { return if wrap == 0.0 { 1.0 } else { 999.0 } }
+    wrap / inside
+}

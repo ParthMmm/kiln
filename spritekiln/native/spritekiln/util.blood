@@ -1,0 +1,125 @@
+namespace spritekiln
+
+/// A command failure. `code` is 2 when the request was wrong and 1 when the work failed.
+pub struct Fail { why: str, code: u8 }
+
+pub fn usage_fail(why: str) -> Fail { Fail { why: why.clone(), code: 2 } }
+
+pub fn run_fail(why: str) -> Fail { Fail { why: why.clone(), code: 1 } }
+
+pub fn hex_byte(b: u8) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let hi = (b / 16).to_u64()
+    let lo = (b % 16).to_u64()
+    out.push(digits[hi .. hi + 1])
+    out.push(digits[lo .. lo + 1])
+    out
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    let hash = std.crypto.sha256(bytes)
+    let out = ""
+    for b in hash { out.push(hex_byte(b)) }
+    out
+}
+
+/// Two decimals, rounded half away from zero, for JSON metrics.
+pub fn f2(x: f64) -> str {
+    let scaled = std.f64.round(x * 100.0).to_i64()
+    let neg = scaled < 0
+    let a = if neg { -scaled } else { scaled }
+    let whole = a / 100
+    let frac = a % 100
+    if neg {
+        if frac < 10 { "-$whole.0$frac" } else { "-$whole.$frac" }
+    } else {
+        if frac < 10 { "$whole.0$frac" } else { "$whole.$frac" }
+    }
+}
+
+fn hex_nibble(b: u8) -> i32 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i32() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i32() + 10 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i32() + 10 }
+    -1
+}
+
+/// `white`, `black`, `magenta` or `#RRGGBB` to 0xRRGGBB.
+pub fn parse_color(text: str) -> u32 fails { Fail } {
+    if text == "white" { return 0xffffff }
+    if text == "black" { return 0x000000 }
+    if text == "magenta" { return 0xff00ff }
+    if text.len() != 7 || text.byte(0) != '#' {
+        fail usage_fail("colour must be white, black, magenta or #RRGGBB, not $text")
+    }
+    let r = hex_nibble(text.byte(1)) * 16 + hex_nibble(text.byte(2))
+    let g = hex_nibble(text.byte(3)) * 16 + hex_nibble(text.byte(4))
+    let b = hex_nibble(text.byte(5)) * 16 + hex_nibble(text.byte(6))
+    if r < 0 || g < 0 || b < 0 { fail usage_fail("bad hex colour $text") }
+    (r.to_u32() << 16) | (g.to_u32() << 8) | b.to_u32()
+}
+
+pub fn color_hex(c: u32) -> str {
+    "#${hex_byte(((c >> 16) & 255).to_u8())}${hex_byte(((c >> 8) & 255).to_u8())}${hex_byte((c & 255).to_u8())}"
+}
+
+pub fn parse_u32(text: str, what: str) -> u32 fails { Fail } {
+    let n = try { std.num.parse_u64(text)? } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail usage_fail("$what must be a non-negative whole number")
+    }
+    if n > 4_294_967_295 { fail usage_fail("$what is too large") }
+    n.to_u32()
+}
+
+pub fn parse_f64(text: str, what: str) -> f64 fails { Fail } {
+    try { std.num.parse_f64(text)? } catch { std.Malformed { .. } => fail usage_fail("$what must be a number") }
+}
+
+pub fn json_string(s: str) -> str { std.json.encode(s) }
+
+pub fn basename(path: str) -> str {
+    let last: u64 = 0
+    let found = false
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == '/' { last = i + 1; found = true }
+        i += 1
+    }
+    if found { path[last .. path.len()].clone() } else { path.clone() }
+}
+
+pub fn join_path(dir: str, name: str) -> str {
+    if dir.is_empty() { return name.clone() }
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+pub fn parent_of(path: str) -> str {
+    std.path.parent(path) ?? ""
+}
+
+pub fn ensure_dir(path: str) needs { std.sys.Fs } fails { Fail } {
+    if path.is_empty() { return }
+    if std.sys.Fs.exists(path) ?? false { return }
+    let parent = parent_of(path)
+    if !parent.is_empty() && parent != path { ensure_dir(parent)? }
+    try { std.sys.Fs.create_dir(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(std.sys.Fs.exists(path) ?? false) { fail run_fail("cannot create directory $path: $kind") }
+        }
+    }
+}
+
+pub fn write_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Fail } {
+    let dir = parent_of(path)
+    if !dir.is_empty() { ensure_dir(dir)? }
+    try { std.sys.Fs.write_atomic(path, bytes)? } catch {
+        std.sys.IoError { kind, .. } => fail run_fail("cannot write $path: $kind")
+    }
+}
+
+pub fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => fail run_fail("cannot read $path: $kind")
+    }
+}

@@ -1,0 +1,179 @@
+namespace spritekiln
+
+@derive(Copy)
+pub struct BBox { x: u32, y: u32, w: u32, h: u32 }
+
+pub struct Cutout { pic: Pic, bg: u32, removed: u64, kept: u64, bbox: BBox }
+
+fn channel_diff(a: u8, b: u8) -> u32 {
+    let x = a.to_i32()
+    let y = b.to_i32()
+    (if x > y { x - y } else { y - x }).to_u32()
+}
+
+fn diff_bg(r: u8, g: u8, b: u8, bg: u32) -> u32 {
+    let dr = channel_diff(r, ((bg >> 16) & 255).to_u8())
+    let dg = channel_diff(g, ((bg >> 8) & 255).to_u8())
+    let db = channel_diff(b, (bg & 255).to_u8())
+    std.num.max(dr, std.num.max(dg, db))
+}
+
+fn auto_bg(p: Pic) -> u32 {
+    let sr: u64 = 0
+    let sg: u64 = 0
+    let sb: u64 = 0
+    let count: u64 = 0
+    let x: u32 = 0
+    while x < p.w {
+        let (rt, gt, bt, at) = p.rgba(x, 0)
+        if at >= 8 { sr += rt.to_u64(); sg += gt.to_u64(); sb += bt.to_u64(); count += 1 }
+        if p.h > 1 {
+            let (rb, gb, bb, ab) = p.rgba(x, p.h - 1)
+            if ab >= 8 { sr += rb.to_u64(); sg += gb.to_u64(); sb += bb.to_u64(); count += 1 }
+        }
+        x += 1
+    }
+    let y: u32 = 1
+    while y + 1 < p.h {
+        let (rl, gl, bl, al) = p.rgba(0, y)
+        if al >= 8 { sr += rl.to_u64(); sg += gl.to_u64(); sb += bl.to_u64(); count += 1 }
+        if p.w > 1 {
+            let (rr, gr, br, ar) = p.rgba(p.w - 1, y)
+            if ar >= 8 { sr += rr.to_u64(); sg += gr.to_u64(); sb += br.to_u64(); count += 1 }
+        }
+        y += 1
+    }
+    if count == 0 { return 0 }
+    let r = (sr / count).to_u32() & 255
+    let g = (sg / count).to_u32() & 255
+    let b = (sb / count).to_u32() & 255
+    (r << 16) | (g << 8) | b
+}
+
+fn bg_like(p: Pic, x: u32, y: u32, bg: u32, tol: u32) -> bool {
+    let (r, g, b, a) = p.rgba(x, y)
+    a < 8 || diff_bg(r, g, b, bg) <= tol
+}
+
+fn visit_bg(p: Pic, mut mask: Vec<bool>, mut stack: Vec<u64>, j: u64, bg: u32, tol: u32) {
+    if mask[j] { return }
+    let x = (j % p.w.to_u64()).to_u32()
+    let y = (j / p.w.to_u64()).to_u32()
+    if bg_like(p, x, y, bg, tol) {
+        mask[j] = true
+        stack.push(j)
+    }
+}
+
+priv fn cutout_op(p: Pic, bg_choice: str, tol: u8, hard: bool, trim: bool, margin: u32) -> Cutout fails { Fail } {
+    let bg = if bg_choice == "auto" { auto_bg(p) } else { parse_color(bg_choice)? }
+    let w64 = p.w.to_u64()
+    let n = w64 * p.h.to_u64()
+    let mask: Vec<bool> = Vec.filled(n, false)
+    let stack: Vec<u64> = []
+    let tol32 = tol.to_u32()
+    let x: u32 = 0
+    while x < p.w {
+        visit_bg(p, mut mask, mut stack, x.to_u64(), bg, tol32)
+        if p.h > 1 { visit_bg(p, mut mask, mut stack, (p.h - 1).to_u64() * w64 + x.to_u64(), bg, tol32) }
+        x += 1
+    }
+    let y: u32 = 1
+    while y + 1 < p.h {
+        visit_bg(p, mut mask, mut stack, y.to_u64() * w64, bg, tol32)
+        if p.w > 1 { visit_bg(p, mut mask, mut stack, y.to_u64() * w64 + (p.w - 1).to_u64(), bg, tol32) }
+        y += 1
+    }
+    while (try stack.pop()).ok() is .Some(i) {
+        let cx = (i % w64).to_u32()
+        let cy = (i / w64).to_u32()
+        if cx > 0 { visit_bg(p, mut mask, mut stack, i - 1, bg, tol32) }
+        if cx + 1 < p.w { visit_bg(p, mut mask, mut stack, i + 1, bg, tol32) }
+        if cy > 0 { visit_bg(p, mut mask, mut stack, i - w64, bg, tol32) }
+        if cy + 1 < p.h { visit_bg(p, mut mask, mut stack, i + w64, bg, tol32) }
+    }
+
+    let out = Pic.blank(p.w, p.h)
+    let removed: u64 = 0
+    let kept: u64 = 0
+    let x0: u32 = p.w
+    let y0: u32 = p.h
+    let x1: u32 = 0
+    let y1: u32 = 0
+    let any = false
+    for oy in 0..p.h {
+        for ox in 0..p.w {
+            let j = p.index(ox, oy)
+            let r = p.px[j]
+            let g = p.px[j + 1]
+            let b = p.px[j + 2]
+            let a = p.px[j + 3]
+            if mask[oy.to_u64() * w64 + ox.to_u64()] {
+                removed += 1
+                continue
+            }
+            let d = diff_bg(r, g, b, bg)
+            let na: u8 = if a < 8 {
+                0
+            } else if hard || tol == 0 || d >= tol32 * 2 {
+                a
+            } else {
+                let t = (d.to_f64() - tol32.to_f64()) / tol32.to_f64()
+                let soft = (std.f64.clamp(t, 0.0, 1.0) * 255.0).to_u32().to_u8()
+                std.num.min(a, soft)
+            }
+            if na == 0 {
+                removed += 1
+                continue
+            }
+            kept += 1
+            out.put(ox, oy, r, g, b, na)
+            if !any || ox < x0 { x0 = ox }
+            if !any || oy < y0 { y0 = oy }
+            if !any || ox > x1 { x1 = ox }
+            if !any || oy > y1 { y1 = oy }
+            any = true
+        }
+    }
+    let bbox = if any {
+        BBox { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 }
+    } else {
+        BBox { x: 0, y: 0, w: 0, h: 0 }
+    }
+    if !trim || !any { return Cutout { pic: out, bg: bg, removed: removed, kept: kept, bbox: bbox } }
+    let bx0 = if bbox.x > margin { bbox.x - margin } else { 0 }
+    let by0 = if bbox.y > margin { bbox.y - margin } else { 0 }
+    let bx1 = std.num.min(p.w, bbox.x + bbox.w + margin)
+    let by1 = std.num.min(p.h, bbox.y + bbox.h + margin)
+    let bw = bx1 - bx0
+    let bh = by1 - by0
+    let cropped = Pic.blank(bw, bh)
+    for cy in 0..bh {
+        for cx in 0..bw {
+            let j = out.index(bx0 + cx, by0 + cy)
+            let k = cropped.index(cx, cy)
+            cropped.px[k] = out.px[j]
+            cropped.px[k + 1] = out.px[j + 1]
+            cropped.px[k + 2] = out.px[j + 2]
+            cropped.px[k + 3] = out.px[j + 3]
+        }
+    }
+    Cutout {
+        pic: cropped,
+        bg: bg,
+        removed: removed,
+        kept: kept,
+        bbox: BBox { x: bx0, y: by0, w: bw, h: bh },
+    }
+}
+
+pub fn silhouette_of(p: Pic) -> Pic {
+    let out = Pic.blank(p.w, p.h)
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let (_, _, _, a) = p.rgba(x, y)
+            if a > 0 { out.put(x, y, 255, 255, 255, a) } else { out.put(x, y, 0, 0, 0, 0) }
+        }
+    }
+    out
+}

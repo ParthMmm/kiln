@@ -1,0 +1,205 @@
+namespace spritekiln
+
+@derive(Copy)
+struct Weighted { c: u32, n: u64 }
+
+fn avg_color(colors: [Weighted]) -> u32 {
+    let sr: u64 = 0
+    let sg: u64 = 0
+    let sb: u64 = 0
+    let total: u64 = 0
+    for w in colors {
+        sr += ((w.c >> 16) & 255).to_u64() * w.n
+        sg += ((w.c >> 8) & 255).to_u64() * w.n
+        sb += (w.c & 255).to_u64() * w.n
+        total += w.n
+    }
+    if total == 0 { return 0 }
+    let r = ((sr + total / 2) / total).to_u32() & 255
+    let g = ((sg + total / 2) / total).to_u32() & 255
+    let b = ((sb + total / 2) / total).to_u32() & 255
+    (r << 16) | (g << 8) | b
+}
+
+fn channel_of(c: u32, ch: u64) -> u32 {
+    if ch == 0 { (c >> 16) & 255 } else if ch == 1 { (c >> 8) & 255 } else { c & 255 }
+}
+
+fn median_cut(colors: [Weighted], n: u64, mut out: Vec<u32>) {
+    if n == 0 || colors.len() == 0 { return }
+    if n == 1 || colors.len() == 1 {
+        out.push(avg_color(colors))
+        return
+    }
+    let rmin: u32 = 255
+    let rmax: u32 = 0
+    let gmin: u32 = 255
+    let gmax: u32 = 0
+    let bmin: u32 = 255
+    let bmax: u32 = 0
+    for w in colors {
+        let r = (w.c >> 16) & 255
+        let g = (w.c >> 8) & 255
+        let b = w.c & 255
+        rmin = std.num.min(rmin, r); rmax = std.num.max(rmax, r)
+        gmin = std.num.min(gmin, g); gmax = std.num.max(gmax, g)
+        bmin = std.num.min(bmin, b); bmax = std.num.max(bmax, b)
+    }
+    let dr = rmax - rmin
+    let dg = gmax - gmin
+    let db = bmax - bmin
+    let ch: u64 = if dr >= dg && dr >= db { 0 } else if dg >= db { 1 } else { 2 }
+    let cols: Vec<Weighted> = []
+    for c in colors { cols.push(c) }
+    cols.sort_by { a, b =>
+        let ca = channel_of(a.c, ch)
+        let cb = channel_of(b.c, ch)
+        if ca < cb { Ordering.Less } else if ca > cb { Ordering.Greater } else if a.c < b.c { Ordering.Less } else if a.c > b.c { Ordering.Greater } else { Ordering.Equal }
+    }
+    let total: u64 = 0
+    for c in colors { total += c.n }
+    let half = total / 2
+    let split: u64 = 1
+    let running: u64 = 0
+    let best_gap: u64 = 0xffff_ffff_ffff_ffff
+    let i: u64 = 0
+    while i + 1 < cols.len() {
+        running += cols[i].n
+        let gap = if running * 2 > half { running * 2 - half } else { half - running * 2 }
+        if gap < best_gap {
+            best_gap = gap
+            split = i + 1
+        }
+        i += 1
+    }
+    let left: Vec<Weighted> = []
+    let right: Vec<Weighted> = []
+    for j in 0..cols.len() {
+        if j < split { left.push(cols[j]) } else { right.push(cols[j]) }
+    }
+    let nl = n / 2
+    let left_n = if nl == 0 { 1 } else { nl }
+    let right_n = if n > left_n { n - left_n } else { 1 }
+    median_cut(left, left_n, mut out)
+    median_cut(right, right_n, mut out)
+}
+
+pub fn palette_from_pic(p: Pic, n: u64) -> Vec<u32> {
+    let hist = Map.new<u32, u64>()
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let (r, g, b, a) = p.rgba(x, y)
+            if a < 8 { continue }
+            let key = r.to_u32() | (g.to_u32() << 8) | (b.to_u32() << 16)
+            let prev = hist.lookup(key) ?? 0u64
+            hist.insert(key, prev + 1)
+        }
+    }
+    let items: Vec<Weighted> = []
+    for kv in hist.entries() {
+        let rgb = ((kv.0 & 255) << 16) | (((kv.0 >> 8) & 255) << 8) | ((kv.0 >> 16) & 255)
+        items.push(Weighted { c: rgb, n: kv.1 })
+    }
+    let out: Vec<u32> = []
+    if items.is_empty() {
+        out.push(0u32)
+    } else {
+        median_cut(items, n, mut out)
+    }
+    out.sort_by { a, b =>
+        if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
+    }
+    out
+}
+
+pub fn palette_from_hex(text: str) -> Vec<u32> fails { Fail } {
+    let out: Vec<u32> = []
+    for part in text.split(",") {
+        let trimmed = part.trim()
+        if trimmed.is_empty() { continue }
+        out.push(parse_color(trimmed)?)
+    }
+    if out.is_empty() { fail usage_fail("palette has no colours") }
+    out
+}
+
+fn nearest_in(r: u32, g: u32, b: u32, palette: [u32]) -> u8 {
+    let best: u64 = 0xffff_ffff_ffff_ffff
+    let best_i: u64 = 0
+    let i: u64 = 0
+    while i < palette.len() {
+        let c = palette[i]
+        let dr = r.to_i64() - ((c >> 16) & 255).to_i64()
+        let dg = g.to_i64() - ((c >> 8) & 255).to_i64()
+        let db = b.to_i64() - (c & 255).to_i64()
+        let d = (dr * dr + dg * dg + db * db).to_u64()
+        if d < best {
+            best = d
+            best_i = i
+        }
+        i += 1
+    }
+    if best_i > 255 || palette.len() > 256 { 0u8 } else { best_i.to_u8() }
+}
+
+fn build_lut(palette: [u32]) -> Vec<u8> {
+    let lut: Vec<u8> = Vec.filled(262144, 0u8)
+    let i: u64 = 0
+    while i < 262144 {
+        let r = ((i >> 12) & 63).to_u32() * 4 + 2
+        let g = ((i >> 6) & 63).to_u32() * 4 + 2
+        let b = (i & 63).to_u32() * 4 + 2
+        lut[i] = nearest_in(r, g, b, palette)
+        i += 1
+    }
+    lut
+}
+
+const BAYER4: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
+
+pub fn remap_pic(p: Pic, palette: [u32], dither: str) -> Pic fails { Fail } {
+    if palette.is_empty() { fail usage_fail("palette is empty") }
+    if palette.len() > 256 { fail usage_fail("palette has more than 256 colours") }
+    if dither != "none" && dither != "bayer4" {
+        fail usage_fail("dither must be none or bayer4, not $dither")
+    }
+    let lut = build_lut(palette)
+    let out = Pic.blank(p.w, p.h)
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let (r, g, b, a) = p.rgba(x, y)
+            if a == 0 { out.put(x, y, 0, 0, 0, 0); continue }
+            let rr = r.to_f64()
+            let rg = g.to_f64()
+            let rb = b.to_f64()
+            if dither == "bayer4" {
+                let bayer = BAYER4[((y % 4) * 4 + (x % 4)).to_u64()].to_f64()
+                let off = (bayer - 7.5) * 4.0
+                rr = std.f64.clamp(rr + off, 0.0, 255.0)
+                rg = std.f64.clamp(rg + off, 0.0, 255.0)
+                rb = std.f64.clamp(rb + off, 0.0, 255.0)
+            }
+            let key = ((rr.to_u32() >> 2).to_u64() << 12) | ((rg.to_u32() >> 2).to_u64() << 6) | (rb.to_u32() >> 2).to_u64()
+            let idx = lut[key].to_u64()
+            let c = palette[idx]
+            out.put(
+                x, y,
+                ((c >> 16) & 255).to_u8(),
+                ((c >> 8) & 255).to_u8(),
+                (c & 255).to_u8(),
+                a,
+            )
+        }
+    }
+    out
+}
+
+pub fn palette_hex_list(palette: [u32]) -> str {
+    let out = "["
+    for i in 0..palette.len() {
+        if i > 0 { out.push(",") }
+        out.push(json_string(color_hex(palette[i])))
+    }
+    out.push("]")
+    out
+}

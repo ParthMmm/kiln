@@ -1,0 +1,13 @@
+namespace spritekiln
+
+/// Fits a picture inside `max` on its longest side without upscaling.
+pub fn thumb_size(w: u32, h: u32, max_side: u32) -> (u32, u32) {
+    fit_box(w, h, max_side.to_u64())
+}
+
+pub fn thumb_op(move p: Pic, max_side: u32) -> Pic fails { Fail } {
+    if max_side == 0 { fail usage_fail("--max must be at least 1") }
+    let (nw, nh) = thumb_size(p.w, p.h, max_side)
+    if nw == p.w && nh == p.h { return p }
+    resize_pic(move p, nw, nh)?
+}

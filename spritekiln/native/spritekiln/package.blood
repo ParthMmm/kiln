@@ -1,0 +1,6 @@
+Package {
+    name: "spritekiln"
+    version: "0.1.0"
+    entry: "spritekiln.main"
+    deps: [Dep { name: "image", source: .Blood }]
+}

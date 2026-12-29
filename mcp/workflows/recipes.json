@@ -1,0 +1,195 @@
+{
+  "dgl": [
+    "workflows/z-image-turbo.dgl",
+    "workflows/pixel-art.dgl",
+    "workflows/material-texture.dgl",
+    "workflows/dgl/img2img.dgl",
+    "workflows/dgl/inpaint.dgl",
+    "workflows/dgl/edit.dgl",
+    "workflows/dgl/multi-take.dgl",
+    "workflows/dgl/material-pass.dgl"
+  ],
+  "workflows": [
+    {
+      "name": "pixel-prop",
+      "description": "Pixel-art prop at several sizes from a klein draw: cutout, per-size grid snap and palette with N colours or a reference picture.",
+      "inputs": {
+        "prompt": "The object only, e.g. 'a red toadstool'.",
+        "style": "Style prefix; '$prompt' is replaced with prompt.",
+        "sizes": "Art sizes in px of the object's longest side (default [128, 256, 384]).",
+        "colors": "Colours per size (default 64).",
+        "palette_image": "Optional reference picture whose palette to lock.",
+        "method": "Grid sampling: mode (default) or nearest.",
+        "seed": "Random when absent.",
+        "lora": "Pixel LoRA file (default Limbicnation klein pixel art).",
+        "lora_strength": "LoRA strength (default 0.85).",
+        "recipe": "Kiln recipe (default flux2-klein-4b)."
+      }
+    },
+    {
+      "name": "pixel-sprite",
+      "description": "One transparent pixel-art sprite from a klein draw: cutout, grid to art size and median-cut palette.",
+      "inputs": {
+        "prompt": "The object only.",
+        "style": "Style prefix; '$prompt' is replaced with prompt.",
+        "art_width": "Art width in pixels (default 256).",
+        "art_height": "Art height in pixels (default 256).",
+        "colors": "Palette size (default 48).",
+        "seed": "Random when absent.",
+        "lora_strength": "LoRA strength (default 0.85)."
+      }
+    },
+    {
+      "name": "pixel-style-match",
+      "description": "Redraw a content picture in pixel art with klein, grid it, and optionally lock colours to a style picture.",
+      "inputs": {
+        "content": "Picture to redraw (required).",
+        "style": "Optional style picture whose palette to lock.",
+        "prompt": "Edit instruction.",
+        "pixel_scale": "Source px per art px for the grid pass (default 2).",
+        "seed": "Random when absent."
+      }
+    },
+    {
+      "name": "pixel-cutout",
+      "description": "Border flood-fill and soft/hard alpha cutout to a trimmed RGBA PNG, with optional silhouette. No diffusion.",
+      "inputs": {
+        "image": "Picture to cut out (required).",
+        "mode": "auto, white, black, magenta or #RRGGBB (default auto).",
+        "tolerance": "Backdrop tolerance 0-1 (default 0.08) or use tol 0-255.",
+        "margin": "Transparent margin kept around the object (default 2).",
+        "trim": "Crop to the object (default true).",
+        "silhouette": "Optional silhouette mask PNG path."
+      }
+    },
+    {
+      "name": "pixel-texture",
+      "description": "Seamless pixel-art texture tile from klein, wrap-seam blended, gridded and palettised, with seam metrics.",
+      "inputs": {
+        "prompt": "The surface, e.g. 'packed dirt path with roots and pebbles'.",
+        "art_width": "Tile width in art pixels (default 128).",
+        "art_height": "Tile height in art pixels (default 128).",
+        "colors": "Palette size (default 32).",
+        "seed": "Random when absent.",
+        "lora_strength": "LoRA strength (default 0.85)."
+      }
+    },
+    {
+      "name": "pixel-grid",
+      "description": "Snap or downscale pixel art to a true grid with majority/mode or nearest sampling, zero blur.",
+      "inputs": {
+        "image": "Picture to snap (required).",
+        "width": "Art width for fixed-size snapping (default 640).",
+        "height": "Art height for fixed-size snapping (default 360).",
+        "scale": "Integer downscale factor.",
+        "cell": "Integer cell size (alternative to scale).",
+        "method": "mode (dominant/median/mean) or nearest.",
+        "mode": "fixed_size (default) or scale_factor."
+      }
+    },
+    {
+      "name": "pixel-palette",
+      "description": "Remap a picture to a reference picture's palette or N median-cut colours, with optional Bayer dither.",
+      "inputs": {
+        "image": "Picture to recolour (required).",
+        "palette_image": "Reference picture for the palette.",
+        "colors": "Colours (default 48).",
+        "dither": "none (default), bayer4 or floyd-steinberg (mapped to bayer4)."
+      }
+    },
+    {
+      "name": "pixel-board",
+      "description": "Paint over a render with klein + pixel LoRA using optional swatches/key references, cut to a pixel grid and palette-locked to swatches.",
+      "inputs": {
+        "render": "Picture to paint over (required).",
+        "swatches": "Optional texture swatches reference.",
+        "key": "Optional style board reference.",
+        "prompt": "Edit instruction.",
+        "art_width": "Art width (default 640).",
+        "art_height": "Art height (default 360).",
+        "seed": "Random when absent.",
+        "lora_strength": "LoRA strength (default 0.85)."
+      }
+    },
+    {
+      "name": "pixel-board-masked",
+      "description": "Masked paint-over with klein + pixel LoRA; pixels outside the mask stay byte for byte (kiln draw --image --mask). Optional grid cut.",
+      "inputs": {
+        "render": "Picture to edit (required).",
+        "mask": "Mask PNG of the same size; white paints, black stays (required).",
+        "prompt": "What the masked area should hold.",
+        "denoise": "Strength 0-1 (default 1).",
+        "steps": "Sampling steps (default 4).",
+        "seed": "Random when absent.",
+        "lora_strength": "LoRA strength (default 0.85).",
+        "swatches": "Optional swatches reference.",
+        "key": "Optional style board reference.",
+        "grid": "Also save a grid cut at art_width x art_height (default false)."
+      }
+    },
+    {
+      "name": "pixel-normal-map",
+      "description": "Model-free tangent-space normal map from a painted or transparent sprite via Scharr luminance height.",
+      "inputs": {
+        "image": "Picture (required).",
+        "strength": "Relief strength (default 2.0).",
+        "inflate": "Accepted for compatibility; silhouette roundness is not used by the Scharr pass.",
+        "detail": "Accepted for compatibility; strength defaults from detail when strength is absent.",
+        "convention": "opengl (default) or directx."
+      }
+    },
+    {
+      "name": "pixel-atlas",
+      "description": "Four prompted props drawn with klein, cut out, gridded, palettised and packed into one 4-column atlas PNG + JSON manifest.",
+      "inputs": {
+        "prompt0": "Prop 0 prompt.",
+        "prompt1": "Prop 1 prompt.",
+        "prompt2": "Prop 2 prompt.",
+        "prompt3": "Prop 3 prompt.",
+        "seed0": "Prop 0 seed.",
+        "seed1": "Prop 1 seed.",
+        "seed2": "Prop 2 seed.",
+        "seed3": "Prop 3 seed.",
+        "cell_width": "Cell width (default 64).",
+        "cell_height": "Cell height (default 64).",
+        "colors": "Palette per prop (default 32)."
+      }
+    },
+    {
+      "name": "cutout-silhouette",
+      "description": "Draw a solid dark shape on a light ground with Z-Image-Turbo, then cut out and save an antialiased RGBA silhouette PNG.",
+      "inputs": {
+        "prompt": "The subject, e.g. 'a fir tree'.",
+        "style": "Words after the subject.",
+        "size": "Longest side of output in px (default 1024).",
+        "seed": "Random when absent.",
+        "threshold": "Brightness cut 0-1 (default 0.5).",
+        "min_speck": "Accepted for compatibility."
+      }
+    },
+    {
+      "name": "material-texture",
+      "description": "Seamless material tile with klein + seam blending; optional tile-safe Scharr normal map. Reports seam continuity.",
+      "inputs": {
+        "prompt": "The material, e.g. 'cork board'.",
+        "size": "Tile side in px, multiple of 16 (default 1024).",
+        "seed": "Random when absent.",
+        "normal_map": "true also saves a normal map (default false).",
+        "normal_strength": "Normal relief strength (default 1)."
+      }
+    },
+    {
+      "name": "z-image-turbo",
+      "description": "Text to image with Z-Image-Turbo via kiln draw: 8 steps, cfg 1.",
+      "inputs": {
+        "prompt": "What to draw, in plain sentences.",
+        "width": "Pixels, a multiple of 16 (default 1024).",
+        "height": "Pixels, a multiple of 16 (default 1024).",
+        "steps": "Sampling steps (default 8).",
+        "seed": "Random when absent.",
+        "cfg": "Guidance (default 1.0).",
+        "negative": "Negative prompt."
+      }
+    }
+  ]
+}

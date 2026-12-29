@@ -1,0 +1,57 @@
+namespace spritekiln
+
+pub struct PbrSet {
+    basecolor: Pic,
+    normal: Pic,
+    height: Pic,
+    roughness: Pic,
+    ao: Pic,
+}
+
+fn gray_value(v: f64) -> u8 {
+    (std.f64.clamp(v, 0.0, 1.0) * 255.0).to_u32().to_u8()
+}
+
+pub fn pbr_set(p: Pic, strength: f64) -> PbrSet {
+    let hs = height_field(p)
+    let height = Pic.blank(p.w, p.h)
+    let roughness = Pic.blank(p.w, p.h)
+    let ao = Pic.blank(p.w, p.h)
+    let base = Pic { w: p.w, h: p.h, px: p.px.clone() }
+    let w64 = p.w.to_u64()
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let i = y.to_u64() * w64 + x.to_u64()
+            let lum = hs[i]
+            let hv = gray_value(lum)
+            height.put(x, y, hv, hv, hv, 255)
+            let (dx, dy) = scharr_grad(hs, p.w, p.h, x, y)
+            let edge = std.f64.sqrt(dx * dx + dy * dy)
+            let detail = std.f64.clamp(edge, 0.0, 1.0)
+            let rough = std.f64.clamp(0.85 - 0.45 * detail + 0.15 * (1.0 - lum), 0.05, 0.95)
+            let rv = gray_value(rough)
+            roughness.put(x, y, rv, rv, rv, 255)
+            let sum: f64 = 0.0
+            let count: u64 = 0
+            let dyi: i64 = -2
+            while dyi <= 2 {
+                let sy = std.num.clamp(y.to_i64() + dyi, 0, p.h.to_i64() - 1).to_u64()
+                let dxi: i64 = -2
+                while dxi <= 2 {
+                    let sx = std.num.clamp(x.to_i64() + dxi, 0, p.w.to_i64() - 1).to_u64()
+                    sum += hs[sy * w64 + sx]
+                    count += 1
+                    dxi += 1
+                }
+                dyi += 1
+            }
+            let blur = sum / count.to_f64()
+            let diff = std.f64.max(0.0, blur - lum)
+            let aov = std.f64.clamp(1.0 - 3.5 * diff - 0.35 * detail, 0.15, 1.0)
+            let av = gray_value(aov)
+            ao.put(x, y, av, av, av, 255)
+        }
+    }
+    let normal = normal_from_height(hs, p.w, p.h, strength)
+    PbrSet { basecolor: base, normal: normal, height: height, roughness: roughness, ao: ao }
+}

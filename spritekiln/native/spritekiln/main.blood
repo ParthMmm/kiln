@@ -1,0 +1,471 @@
+namespace spritekiln
+
+const VERSION: str = "0.1.0"
+
+const USAGE: str = """
+spritekiln - pixel and PBR post-processing in pure Blood
+usage:
+  spritekiln cutout IN.png OUT.png [--bg auto|white|black|magenta|#RRGGBB] [--tol 24] [--trim] [--hard] [--margin N] [--silhouette MASK.png]
+  spritekiln grid IN.png OUT.png --cell N | --size WxH [--mode nearest|mode]
+  spritekiln palette IN.png OUT.png --colors N [--palette FILE.png|#hex,...] [--dither none|bayer4]
+  spritekiln seamless IN.png OUT.png [--blend 0.18]
+  spritekiln normal IN.png OUT.png [--strength 2.0]
+  spritekiln atlas OUT.png OUT.json FILES... [--pad 1] [--cols N]
+  spritekiln pbr IN.png OUT_DIR [--strength 2.0]
+  spritekiln sheet OUT.png FILES... [--cols N] [--tile 256]
+  spritekiln thumb IN.png OUT.png [--max 512]
+  spritekiln --version | --help
+"""
+
+fn say(line: str) needs { std.sys.Stdio } fails { Fail } {
+    try { std.sys.Stdio.write_out(line)? } catch {
+        std.sys.IoError { kind, .. } => fail run_fail("cannot write to stdout: $kind")
+    }
+}
+
+fn save_png_hashed(path: str, move p: Pic) -> str needs { std.sys.Fs } fails { Fail } {
+    let bytes = encode_png(p)?
+    write_bytes(path, bytes)?
+    sha256_hex(bytes)
+}
+
+fn parse_size(text: str) -> (u32, u32) fails { Fail } {
+    let parts = text.split("x")
+    if parts.len() != 2 { fail usage_fail("--size takes WIDTHxHEIGHT, such as 640x360") }
+    (parse_u32(parts[0].clone(), "width")?, parse_u32(parts[1].clone(), "height")?)
+}
+
+fn bool_flag(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+fn do_cutout(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Fail } {
+    let timer = std.time.Timer.start()
+    let pos: Vec<str> = []
+    let bg = "auto"
+    let tol = 24u32
+    let trim = false
+    let hard = false
+    let margin = 0u32
+    let silhouette = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--bg" {
+            i += 1
+            if i >= args.len() { fail usage_fail("--bg needs a colour") }
+            bg = args[i].clone()
+        } else if a == "--tol" {
+            i += 1
+            if i >= args.len() { fail usage_fail("--tol needs a value") }
+            tol = parse_u32(args[i].clone(), "--tol")?
+            if tol > 255 { fail usage_fail("--tol must be 0..255") }
+        } else if a == "--trim" {
+            trim = true
+        } else if a == "--hard" {
+            hard = true
+        } else if a == "--margin" {
+            i += 1
+            if i >= args.len() { fail usage_fail("--margin needs a value") }
+            margin = parse_u32(args[i].clone(), "--margin")?
+        } else if a == "--silhouette" {
+            i += 1
+            if i >= args.len() { fail usage_fail("--silhouette needs a path") }
+            silhouette = args[i].clone()
+        } else if a.starts_with("--") {
+            fail usage_fail("unknown option $a for cutout")
+        } else {
+            pos.push(a)
+        }
+        i += 1
+    }
+    if pos.len() != 2 { fail usage_fail("cutout takes IN.png OUT.png") }
+    let input = pos[0].clone()
+    let output = pos[1].clone()
+    let p = load_pic(input)?
+    if tol > 255 { fail usage_fail("--tol must be 0..255") }
+    let result = cutout_op(p, bg, tol.to_u8(), hard, trim, margin)?
+    let w = result.pic.w
+    let h = result.pic.h
+    if !silhouette.is_empty() {
+        let mask = silhouette_of(result.pic)
+        save_png_hashed(silhouette, mask)?
+    }
+    let sha = save_png_hashed(output, result.pic)?
+    let ms = timer.elapsed_ms()
+    let line = "{\"cmd\":\"cutout\",\"out\":${json_string(output)},\"width\":$w,\"height\":$h,\"ms\":$ms,\"sha256\":\"$sha\",\"bg\":\"${color_hex(result.bg)}\",\"tol\":$tol,\"removed\":${result.removed},\"kept\":${result.kept},\"trim\":${bool_flag(trim)},\"hard\":${bool_flag(hard)},\"bbox\":{\"x\":${result.bbox.x},\"y\":${result.bbox.y},\"w\":${result.bbox.w},\"h\":${result.bbox.h}},\"silhouette\":${json_string(silhouette)}}"
+    say("$line\n")?
+}
+
+fn do_grid(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Fail } {
+    let timer = std.time.Timer.start()
+    let pos: Vec<str> = []
+    let cell: u32 = 0
+    let size_text = ""
+    let mode = "nearest"
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--cell" {
+            i += 1
+            if i >= args.len() { fail usage_fail("--cell needs a value") }
+            cell = parse_u32(args[i].clone(), "--cell")?
+            if cell == 0 { fail usage_fail("--cell must be at least 1") }
+        } else if a == "--size" {
+            i += 1
+            if i >= args.len() { fail usage_fail("--size needs WIDTHxHEIGHT") }
+            size_text = args[i].clone()
+        } else if a == "--mode" {
+            i += 1
+            if i >= args.len() { fail usage_fail("--mode needs nearest or mode") }
+            mode = args[i].clone()
+        } else if a.starts_with("--") {
+            fail usage_fail("unknown option $a for grid")
+        } else {
+            pos.push(a)
+        }
+        i += 1
+    }
+    if pos.len() != 2 { fail usage_fail("grid takes IN.png OUT.png") }
+    if (cell > 0) == !size_text.is_empty() { fail usage_fail("grid needs exactly one of --cell or --size") }
+    let input = pos[0].clone()
+    let output = pos[1].clone()
+    let p = load_pic(input)?
+    let out_w: u32 = 0
+    let out_h: u32 = 0
+    if cell > 0 {
+        out_w = std.num.max(p.w / cell, 1u32)
+        out_h = std.num.max(p.h / cell, 1u32)
+    } else {
+        let dims = parse_size(size_text)?
+        out_w = dims.0
+        out_h = dims.1
+    }
+    let out = grid_pic(p, out_w, out_h, mode)?
+    let w = out.w
+    let h = out.h
+    let sha = save_png_hashed(output, out)?
+    let ms = timer.elapsed_ms()
+    let line = "{\"cmd\":\"grid\",\"out\":${json_string(output)},\"width\":$w,\"height\":$h,\"ms\":$ms,\"sha256\":\"$sha\",\"cell\":$cell,\"mode\":${json_string(mode)}}"
+    say("$line\n")?
+}
+
+fn do_palette(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Fail } {
+    let timer = std.time.Timer.start()
+    let pos: Vec<str> = []
+    let colors: u32 = 0
+    let palette_arg = ""
+    let dither = "none"
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--colors" {
+            i += 1
+            if i >= args.len() { fail usage_fail("--colors needs a value") }
+            colors = parse_u32(args[i].clone(), "--colors")?
+            if colors == 0 { fail usage_fail("--colors must be at least 1") }
+        } else if a == "--palette" {
+            i += 1
+            if i >= args.len() { fail usage_fail("--palette needs a file or hex list") }
+            palette_arg = args[i].clone()
+        } else if a == "--dither" {
+            i += 1
+            if i >= args.len() { fail usage_fail("--dither needs none or bayer4") }
+            dither = args[i].clone()
+        } else if a.starts_with("--") {
+            fail usage_fail("unknown option $a for palette")
+        } else {
+            pos.push(a)
+        }
+        i += 1
+    }
+    if pos.len() != 2 { fail usage_fail("palette takes IN.png OUT.png") }
+    let input = pos[0].clone()
+    let output = pos[1].clone()
+    let p = load_pic(input)?
+    let palette: Vec<u32> = []
+    if palette_arg.is_empty() {
+        if colors == 0 { fail usage_fail("palette needs --colors N or --palette") }
+        palette = palette_from_pic(p, colors.to_u64())
+    } else if palette_arg.starts_with("#") {
+        palette = palette_from_hex(palette_arg)?
+    } else {
+        let ref = load_pic(palette_arg)?
+        let n: u64 = if colors == 0 { 16 } else { colors.to_u64() }
+        palette = palette_from_pic(ref, n)
+    }
+    let out = remap_pic(p, palette, dither)?
+    let w = out.w
+    let h = out.h
+    let sha = save_png_hashed(output, out)?
+    let ms = timer.elapsed_ms()
+    let line = "{\"cmd\":\"palette\",\"out\":${json_string(output)},\"width\":$w,\"height\":$h,\"ms\":$ms,\"sha256\":\"$sha\",\"colors\":${palette.len()},\"dither\":${json_string(dither)},\"palette\":${palette_hex_list(palette)}}"
+    say("$line\n")?
+}
+
+fn do_seamless(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Fail } {
+    let timer = std.time.Timer.start()
+    let pos: Vec<str> = []
+    let blend = 0.18
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--blend" {
+            i += 1
+            if i >= args.len() { fail usage_fail("--blend needs a value") }
+            blend = parse_f64(args[i].clone(), "--blend")?
+        } else if a.starts_with("--") {
+            fail usage_fail("unknown option $a for seamless")
+        } else {
+            pos.push(a)
+        }
+        i += 1
+    }
+    if pos.len() != 2 { fail usage_fail("seamless takes IN.png OUT.png") }
+    let p = load_pic(pos[0].clone())?
+    let out = seamless_op(p, blend)?
+    let w = out.w
+    let h = out.h
+    let sx = seam_ratio_x(out)
+    let sy = seam_ratio_y(out)
+    let sha = save_png_hashed(pos[1], out)?
+    let ms = timer.elapsed_ms()
+    let line = "{\"cmd\":\"seamless\",\"out\":${json_string(pos[1])},\"width\":$w,\"height\":$h,\"ms\":$ms,\"sha256\":\"$sha\",\"blend\":${f2(blend)},\"seam\":{\"x\":${f2(sx)},\"y\":${f2(sy)}}}"
+    say("$line\n")?
+}
+
+fn do_normal(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Fail } {
+    let timer = std.time.Timer.start()
+    let pos: Vec<str> = []
+    let strength = 2.0
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--strength" {
+            i += 1
+            if i >= args.len() { fail usage_fail("--strength needs a value") }
+            strength = parse_f64(args[i].clone(), "--strength")?
+        } else if a.starts_with("--") {
+            fail usage_fail("unknown option $a for normal")
+        } else {
+            pos.push(a)
+        }
+        i += 1
+    }
+    if pos.len() != 2 { fail usage_fail("normal takes IN.png OUT.png") }
+    let p = load_pic(pos[0].clone())?
+    let out = normal_pic(p, strength)
+    let w = out.w
+    let h = out.h
+    let sha = save_png_hashed(pos[1], out)?
+    let ms = timer.elapsed_ms()
+    let line = "{\"cmd\":\"normal\",\"out\":${json_string(pos[1])},\"width\":$w,\"height\":$h,\"ms\":$ms,\"sha256\":\"$sha\",\"strength\":${f2(strength)}}"
+    say("$line\n")?
+}
+
+fn do_atlas(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Fail } {
+    let timer = std.time.Timer.start()
+    let pos: Vec<str> = []
+    let pad = 1u32
+    let cols = 0u32
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--pad" {
+            i += 1
+            if i >= args.len() { fail usage_fail("--pad needs a value") }
+            pad = parse_u32(args[i].clone(), "--pad")?
+        } else if a == "--cols" {
+            i += 1
+            if i >= args.len() { fail usage_fail("--cols needs a value") }
+            cols = parse_u32(args[i].clone(), "--cols")?
+            if cols == 0 { fail usage_fail("--cols must be at least 1") }
+        } else if a.starts_with("--") {
+            fail usage_fail("unknown option $a for atlas")
+        } else {
+            pos.push(a)
+        }
+        i += 1
+    }
+    if pos.len() < 3 { fail usage_fail("atlas takes OUT.png OUT.json FILES...") }
+    let out_png = pos[0].clone()
+    let out_json = pos[1].clone()
+    let frames: Vec<Pic> = []
+    let files: Vec<str> = []
+    for k in 2..pos.len() {
+        files.push(pos[k].clone())
+        frames.push(load_pic(pos[k].clone())?)
+    }
+    let laid = atlas_pack(frames, pad, cols)?
+    let w = laid.pic.w
+    let h = laid.pic.h
+    let manifest = "{\"meta\":{\"image\":${json_string(basename(out_png))},\"width\":$w,\"height\":$h,\"pad\":$pad,\"cols\":${laid.cols},\"rows\":${laid.rows},\"frames\":${laid.frames.len()}},\"frames\":["
+    for k in 0..laid.frames.len() {
+        let pl = laid.frames[k]
+        let src_file = files[pl.src]
+        let src = frames[pl.src]
+        if k > 0 { manifest.push(",") }
+        manifest.push("{\"name\":${json_string(basename(src_file))},\"file\":${json_string(src_file)},\"frame\":{\"x\":${pl.x},\"y\":${pl.y},\"w\":${pl.w},\"h\":${pl.h}},\"bounds\":{\"x\":${pl.x},\"y\":${pl.y},\"w\":${pl.w},\"h\":${pl.h}},\"pivot\":{\"x\":0.5,\"y\":0.5},\"sourceSize\":{\"w\":${src.w},\"h\":${src.h}}}")
+    }
+    manifest.push("]}")
+    write_bytes(out_json, std.bytes.of_str(manifest))?
+    let sha = save_png_hashed(out_png, laid.pic)?
+    let ms = timer.elapsed_ms()
+    let line = "{\"cmd\":\"atlas\",\"out\":${json_string(out_png)},\"manifest\":${json_string(out_json)},\"width\":$w,\"height\":$h,\"ms\":$ms,\"sha256\":\"$sha\",\"frames\":${laid.frames.len()},\"cols\":${laid.cols},\"pad\":$pad}"
+    say("$line\n")?
+}
+
+fn do_pbr(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Fail } {
+    let timer = std.time.Timer.start()
+    let pos: Vec<str> = []
+    let strength = 2.0
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--strength" {
+            i += 1
+            if i >= args.len() { fail usage_fail("--strength needs a value") }
+            strength = parse_f64(args[i].clone(), "--strength")?
+        } else if a.starts_with("--") {
+            fail usage_fail("unknown option $a for pbr")
+        } else {
+            pos.push(a)
+        }
+        i += 1
+    }
+    if pos.len() != 2 { fail usage_fail("pbr takes IN.png OUT_DIR") }
+    let input = pos[0].clone()
+    let out_dir = pos[1].clone()
+    let p = load_pic(input)?
+    let w = p.w
+    let h = p.h
+    ensure_dir(out_dir)?
+    let set = pbr_set(p, strength)
+    let PbrSet { basecolor, normal, height, roughness, ao } = set
+    let base_path = join_path(out_dir, "basecolor.png")
+    let normal_path = join_path(out_dir, "normal.png")
+    let height_path = join_path(out_dir, "height.png")
+    let roughness_path = join_path(out_dir, "roughness.png")
+    let ao_path = join_path(out_dir, "ao.png")
+    let h_base = save_png_hashed(base_path, basecolor)?
+    let h_normal = save_png_hashed(normal_path, normal)?
+    let h_height = save_png_hashed(height_path, height)?
+    let h_rough = save_png_hashed(roughness_path, roughness)?
+    let h_ao = save_png_hashed(ao_path, ao)?
+    let ms = timer.elapsed_ms()
+    let line = "{\"cmd\":\"pbr\",\"out\":${json_string(out_dir)},\"width\":$w,\"height\":$h,\"ms\":$ms,\"sha256\":\"$h_normal\",\"strength\":${f2(strength)},\"files\":{\"basecolor\":${json_string(base_path)},\"normal\":${json_string(normal_path)},\"height\":${json_string(height_path)},\"roughness\":${json_string(roughness_path)},\"ao\":${json_string(ao_path)}},\"hashes\":{\"basecolor\":\"$h_base\",\"normal\":\"$h_normal\",\"height\":\"$h_height\",\"roughness\":\"$h_rough\",\"ao\":\"$h_ao\"}}"
+    say("$line\n")?
+}
+
+fn do_sheet(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Fail } {
+    let timer = std.time.Timer.start()
+    let pos: Vec<str> = []
+    let cols = 0u32
+    let tile = 256u32
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--cols" {
+            i += 1
+            if i >= args.len() { fail usage_fail("--cols needs a value") }
+            cols = parse_u32(args[i].clone(), "--cols")?
+            if cols == 0 { fail usage_fail("--cols must be at least 1") }
+        } else if a == "--tile" {
+            i += 1
+            if i >= args.len() { fail usage_fail("--tile needs a value") }
+            tile = parse_u32(args[i].clone(), "--tile")?
+            if tile == 0 { fail usage_fail("--tile must be at least 1") }
+        } else if a.starts_with("--") {
+            fail usage_fail("unknown option $a for sheet")
+        } else {
+            pos.push(a)
+        }
+        i += 1
+    }
+    if pos.len() < 2 { fail usage_fail("sheet takes OUT.png FILES...") }
+    let frames: Vec<Pic> = []
+    for k in 1..pos.len() {
+        frames.push(load_pic(pos[k].clone())?)
+    }
+    let count = frames.len()
+    let made = sheet_op(move frames, cols, tile)?
+    let w = made.pic.w
+    let h = made.pic.h
+    let sha = save_png_hashed(pos[0].clone(), made.pic)?
+    let ms = timer.elapsed_ms()
+    let line = "{\"cmd\":\"sheet\",\"out\":${json_string(pos[0])},\"width\":$w,\"height\":$h,\"ms\":$ms,\"sha256\":\"$sha\",\"count\":$count,\"cols\":${made.cols},\"rows\":${made.rows},\"tile\":${made.tile}}"
+    say("$line\n")?
+}
+
+fn do_thumb(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Fail } {
+    let timer = std.time.Timer.start()
+    let pos: Vec<str> = []
+    let max_side = 512u32
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--max" {
+            i += 1
+            if i >= args.len() { fail usage_fail("--max needs a value") }
+            max_side = parse_u32(args[i].clone(), "--max")?
+        } else if a.starts_with("--") {
+            fail usage_fail("unknown option $a for thumb")
+        } else {
+            pos.push(a)
+        }
+        i += 1
+    }
+    if pos.len() != 2 { fail usage_fail("thumb takes IN.png OUT.png") }
+    let p = load_pic(pos[0].clone())?
+    let in_w = p.w
+    let in_h = p.h
+    let out = thumb_op(move p, max_side)?
+    let w = out.w
+    let h = out.h
+    let sha = save_png_hashed(pos[1], out)?
+    let ms = timer.elapsed_ms()
+    let line = "{\"cmd\":\"thumb\",\"out\":${json_string(pos[1])},\"width\":$w,\"height\":$h,\"ms\":$ms,\"sha256\":\"$sha\",\"inWidth\":$in_w,\"inHeight\":$in_h,\"max\":$max_side}"
+    say("$line\n")?
+}
+
+fn dispatch(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Fail } {
+    if args.is_empty() { fail usage_fail(USAGE.trim()) }
+    let cmd = args[0].clone()
+    if cmd == "--version" || cmd == "-v" {
+        say("spritekiln $VERSION\n")?
+    } else if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        say(USAGE)?
+    } else if cmd == "cutout" {
+        do_cutout(args)?
+    } else if cmd == "grid" {
+        do_grid(args)?
+    } else if cmd == "palette" {
+        do_palette(args)?
+    } else if cmd == "seamless" {
+        do_seamless(args)?
+    } else if cmd == "normal" {
+        do_normal(args)?
+    } else if cmd == "atlas" {
+        do_atlas(args)?
+    } else if cmd == "pbr" {
+        do_pbr(args)?
+    } else if cmd == "sheet" {
+        do_sheet(args)?
+    } else if cmd == "thumb" {
+        do_thumb(args)?
+    } else {
+        fail usage_fail("unknown command $cmd. Run spritekiln --help.")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let outcome = try { dispatch(args)? }
+        if outcome is .Err(f) {
+            std.sys.Stdio.eprintln("spritekiln: ${f.why}")
+            return f.code
+        }
+        return 0
+    }
+}

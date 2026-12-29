@@ -1,0 +1,220 @@
+namespace spritekiln
+
+test "sha256 matches the known vectors" {
+    assert sha256_hex([]) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let abc = std.bytes.of_str("abc")
+    assert sha256_hex(abc) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "colours parse and format" {
+    assert parse_color("#102030")? == 0x102030
+    assert color_hex(0x102030) == "#102030"
+    assert parse_color("white")? == 0xffffff
+    assert parse_color("magenta")? == 0xff00ff
+    let bad = try { parse_color("nope")? }
+    if bad is .Ok(_) { assert false }
+}
+
+test "metrics format with two decimals" {
+    assert f2(2.0) == "2.00"
+    assert f2(1.234) == "1.23"
+    assert f2(0.18) == "0.18"
+}
+
+fn colour_pic(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Pic {
+    let p = Pic.blank(w, h)
+    for y in 0..h { for x in 0..w { p.put(x, y, r, g, b, a) } }
+    p
+}
+
+test "cutout floods the white border and trims the red centre" {
+    let p = colour_pic(5, 5, 255, 255, 255, 255)
+    for y in 1..p.h - 1 { for x in 1..p.w - 1 { p.put(x, y, 255, 0, 0, 255) } }
+    let out = cutout_op(p, "white", 24, true, true, 0)?
+    assert out.removed == 16
+    assert out.kept == 9
+    assert out.pic.w == 3 && out.pic.h == 3
+    assert out.bbox.x == 1 && out.bbox.y == 1 && out.bbox.w == 3 && out.bbox.h == 3
+    let (r, g, b, a) = out.pic.rgba(1, 1)
+    assert r == 255 && g == 0 && b == 0 && a == 255
+    let auto = cutout_op(p, "auto", 24, true, false, 0)?
+    assert auto.bg == 0xffffff
+    assert auto.removed == 16 && auto.kept == 9
+    let sil = silhouette_of(out.pic)
+    let (sr, sg, sb, sa) = sil.rgba(0, 0)
+    assert sr == 255 && sg == 255 && sb == 255 && sa == 255
+}
+
+test "cutout soft alpha fades near the backdrop colour" {
+    let p = colour_pic(3, 3, 255, 255, 255, 255)
+    p.put(1, 1, 230, 230, 230, 255)
+    let out = cutout_op(p, "white", 24, false, false, 0)?
+    let (_, _, _, a) = out.pic.rgba(1, 1)
+    assert a > 0 && a < 255
+}
+
+test "cutout trims with a margin" {
+    let p = colour_pic(6, 6, 0, 0, 0, 0)
+    for y in 2..p.h - 2 { for x in 2..p.w - 2 { p.put(x, y, 255, 0, 0, 255) } }
+    let out = cutout_op(p, "black", 24, true, true, 1)?
+    assert out.pic.w == 4 && out.pic.h == 4
+    assert out.bbox.x == 1 && out.bbox.y == 1
+}
+
+test "grid snaps a block image in mode and nearest" {
+    let p = Pic.blank(4, 4)
+    for y in 0..p.h {
+        for x in 0..p.w {
+            if y < 2 && x < 2 { p.put(x, y, 255, 0, 0, 255) }
+            if y < 2 && x >= 2 { p.put(x, y, 0, 255, 0, 255) }
+            if y >= 2 && x < 2 { p.put(x, y, 0, 0, 255, 255) }
+            if y >= 2 && x >= 2 { p.put(x, y, 255, 255, 255, 255) }
+        }
+    }
+    let m = grid_pic(p, 2, 2, "mode")?
+    let n = grid_pic(p, 2, 2, "nearest")?
+    for out in [m, n] {
+        let (r, g, b, a) = out.rgba(0, 0)
+        assert r == 255 && g == 0 && b == 0 && a == 255
+        let (r2, g2, b2, _) = out.rgba(1, 0)
+        assert r2 == 0 && g2 == 255 && b2 == 0
+        let (r3, g3, b3, _) = out.rgba(0, 1)
+        assert r3 == 0 && g3 == 0 && b3 == 255
+        let (r4, g4, b4, _) = out.rgba(1, 1)
+        assert r4 == 255 && g4 == 255 && b4 == 255
+    }
+    let bad = try { grid_pic(p, 8, 8, "nearest")? }
+    if bad is .Ok(_) { assert false }
+}
+
+test "palette median cut and locked remap" {
+    let p = Pic.blank(4, 1)
+    p.put(0, 0, 255, 0, 0, 255)
+    p.put(1, 0, 0, 255, 0, 255)
+    p.put(2, 0, 0, 0, 255, 255)
+    p.put(3, 0, 255, 255, 0, 255)
+    let pal = palette_from_pic(p, 2)
+    assert pal.len() == 2
+    let locked = palette_from_hex("#ff0000,#0000ff")?
+    let out = remap_pic(p, locked, "none")?
+    let (r0, g0, b0, _) = out.rgba(0, 0)
+    assert r0 == 255 && g0 == 0 && b0 == 0
+    let (r2, g2, b2, _) = out.rgba(2, 0)
+    assert r2 == 0 && g2 == 0 && b2 == 255
+}
+
+test "bayer4 dithering spreads a flat grey across two colours" {
+    let p = colour_pic(4, 4, 128, 128, 128, 255)
+    let bw = palette_from_hex("#000000,#ffffff")?
+    let plain = remap_pic(p, bw, "none")?
+    let dithered = remap_pic(p, bw, "bayer4")?
+    let (pr, _, _, _) = plain.rgba(0, 0)
+    assert pr == 255
+    let min_r: u8 = 255
+    let max_r: u8 = 0
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let (r, _, _, _) = dithered.rgba(x, y)
+            min_r = std.num.min(min_r, r)
+            max_r = std.num.max(max_r, r)
+        }
+    }
+    assert min_r == 0 && max_r == 255
+}
+
+test "seamless wraps an edge and reports the metric" {
+    let p = Pic.blank(8, 8)
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let v = (x * 32).to_u8()
+            p.put(x, y, v, v, v, 255)
+        }
+    }
+    let out = seamless_op(p, 0.25)?
+    assert out.w == 8 && out.h == 8
+    assert seam_ratio_x(out) < 2.0
+    assert seam_ratio_y(out) < 2.0
+    let flat = colour_pic(4, 4, 40, 80, 120, 255)
+    assert seam_ratio_x(flat) == 1.0
+    assert seam_ratio_y(flat) == 1.0
+}
+
+test "normal map of a flat image is 128,128,255 and a ramp tilts" {
+    let flat = colour_pic(4, 4, 120, 120, 120, 255)
+    let n = normal_pic(flat, 2.0)
+    let (r, g, b, a) = n.rgba(2, 2)
+    assert r == 128 && g == 128 && b == 255 && a == 255
+    let ramp = Pic.blank(4, 4)
+    for y in 0..ramp.h {
+        for x in 0..ramp.w {
+            let v = (x * 85).to_u8()
+            ramp.put(x, y, v, v, v, 255)
+        }
+    }
+    let rn = normal_pic(ramp, 2.0)
+    let (rr, rg, rb, _) = rn.rgba(1, 1)
+    assert rr < 128
+    assert rg == 128
+    assert rb > 200
+}
+
+test "pbr makes five pictures of the same size" {
+    let p = Pic.blank(4, 4)
+    for y in 0..p.h {
+        for x in 0..p.w {
+            let v = ((x * 4 + y) * 15).to_u8()
+            p.put(x, y, v, v, v, 255)
+        }
+    }
+    let set = pbr_set(p, 2.0)
+    assert set.basecolor.w == 4 && set.normal.w == 4 && set.height.w == 4
+    assert set.roughness.w == 4 && set.ao.w == 4
+    let (hr, hg, hb, _) = set.height.rgba(1, 1)
+    assert hr == hg && hg == hb
+    let (or, _, _, _) = set.ao.rgba(0, 0)
+    assert or >= 38
+}
+
+test "atlas packs a grid and copies pixels" {
+    let a = colour_pic(2, 2, 255, 0, 0, 255)
+    let b = colour_pic(3, 1, 0, 255, 0, 255)
+    let frames: Vec<Pic> = []
+    frames.push(a)
+    frames.push(b)
+    let laid = atlas_pack(frames, 1, 2)?
+    assert laid.pic.w == 7 && laid.pic.h == 2
+    assert laid.frames.len() == 2
+    assert laid.frames[1].x == 4 && laid.frames[1].y == 0
+    let (r, g, _, _) = laid.pic.rgba(0, 0)
+    assert r == 255 && g == 0
+    let (r2, g2, _, _) = laid.pic.rgba(4, 0)
+    assert r2 == 0 && g2 == 255
+}
+
+test "atlas shelf packer stays in bounds" {
+    let a = colour_pic(4, 4, 10, 20, 30, 255)
+    let b = colour_pic(3, 2, 40, 50, 60, 255)
+    let c = colour_pic(2, 5, 70, 80, 90, 255)
+    let frames: Vec<Pic> = []
+    frames.push(a)
+    frames.push(b)
+    frames.push(c)
+    let laid = atlas_pack(frames, 1, 0)?
+    for pl in laid.frames {
+        assert pl.x + pl.w <= laid.pic.w
+        assert pl.y + pl.h <= laid.pic.h
+    }
+}
+
+test "sheet and thumb sizes" {
+    let frames: Vec<Pic> = []
+    frames.push(colour_pic(2, 2, 255, 0, 0, 255))
+    frames.push(colour_pic(2, 2, 0, 255, 0, 255))
+    let made = sheet_op(frames, 2, 4)?
+    assert made.pic.w == 8 && made.pic.h == 4
+    assert made.cols == 2 && made.rows == 1
+    let (r, g, _, _) = made.pic.rgba(1, 1)
+    assert r == 255 && g == 0
+    assert thumb_size(2048, 1536, 512) == (512, 384)
+    assert thumb_size(64, 48, 256) == (64, 48)
+}
